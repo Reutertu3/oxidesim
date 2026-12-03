@@ -1,0 +1,35 @@
+# Three Holybro X500 on a field in Dortmund, facing north, 5 m apart.
+# Start it with: oxidesim run scenarios/dortmund-x500.toml
+
+[world]
+# Latitude and longitude of the first vehicle, in degrees.
+home = [51.4933536474, 7.4245319308]
+# Ground altitude above mean sea level, in metres.
+altitude = 100.0
+# Direction the vehicles face, in degrees from north.
+heading = 0.0
+# Distance between the vehicles in the row, in metres. The row goes to the right of the heading.
+spacing = 5.0
+# Address and UDP port of the ground station. The vehicles send their MAVLink there.
+gcs = "127.0.0.1:14550"
+# Simulation speed. 1 is real time. Only SITL vehicles use it.
+speedup = 1.0
+
+# backend: "sitl" runs the real firmware (ArduPilot only at this time), "lite" a protocol-level vehicle without
+# a flight model. firmware: "ardupilot" or "px4". params: parameter files that are loaded after the frame defaults,
+# relative to this file.
+
+[[vehicle]]
+backend = "sitl"
+firmware = "ardupilot"
+system_id = 1
+
+[[vehicle]]
+backend = "sitl"
+firmware = "ardupilot"
+system_id = 2
+
+[[vehicle]]
+backend = "sitl"
+firmware = "ardupilot"
+system_id = 3

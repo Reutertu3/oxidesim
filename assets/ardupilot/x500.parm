@@ -1,0 +1,47 @@
+# SITL defaults for the Holybro X500 V2 with ArduCopter.
+# OxideSim loads this file before the parameter files of the scenario.
+
+# Quad X frame.
+FRAME_CLASS 1
+FRAME_TYPE 1
+
+# Battery: analog voltage and current, 4S 5000 mAh.
+BATT_MONITOR 4
+BATT_CAPACITY 5000
+BATT_LOW_VOLT 14.0
+BATT_CRT_VOLT 13.2
+
+# Motors: 2216 920 KV with 10 inch propellers.
+MOT_THST_HOVER 0.38
+MOT_SPIN_ARM 0.10
+MOT_SPIN_MIN 0.15
+MOT_BAT_VOLT_MAX 16.8
+MOT_BAT_VOLT_MIN 13.2
+
+# Accelerometer calibration of the two simulated IMUs. ArduPilot does not arm with an offset of exactly zero.
+INS_ACCOFFS_X 0.001
+INS_ACCOFFS_Y 0.001
+INS_ACCOFFS_Z 0.001
+INS_ACC2OFFS_X 0.001
+INS_ACC2OFFS_Y 0.001
+INS_ACC2OFFS_Z 0.001
+
+# The simulated RC sticks: the full range on all channels, centre at 1500.
+RC1_MIN 1000
+RC1_MAX 2000
+RC2_MIN 1000
+RC2_MAX 2000
+RC3_MIN 1000
+RC3_MAX 2000
+RC4_MIN 1000
+RC4_MAX 2000
+
+# No RC transmitter is connected in the simulation: the ground station is the only pilot.
+FS_THR_ENABLE 0
+FS_GCS_ENABLE 1
+
+# Flight: 8 m/s mission speed, 5 m/s climb, 3 m/s descent.
+WPNAV_SPEED 800
+WPNAV_SPEED_UP 500
+WPNAV_SPEED_DN 300
+RTL_ALT 3000

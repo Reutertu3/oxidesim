@@ -1,0 +1,152 @@
+//! The scenario file: where the vehicles stand and what they run.
+
+use std::path::PathBuf;
+
+use serde::Deserialize;
+
+const METERS_PER_DEG: f64 = 111_320.0;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scenario {
+    pub world: World,
+    #[serde(rename = "vehicle", default)]
+    pub vehicles: Vec<Vehicle>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct World {
+    /// Latitude and longitude of the first vehicle, in degrees.
+    pub home: [f64; 2],
+    #[serde(default)]
+    pub altitude: f32,
+    #[serde(default)]
+    pub heading: f32,
+    #[serde(default = "spacing")]
+    pub spacing: f64,
+    #[serde(default = "gcs")]
+    pub gcs: String,
+    #[serde(default = "speedup")]
+    pub speedup: f32,
+}
+
+fn spacing() -> f64 {
+    5.0
+}
+fn gcs() -> String {
+    "127.0.0.1:14550".into()
+}
+fn speedup() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    Sitl,
+    Lite,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Firmware {
+    Ardupilot,
+    Px4,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Vehicle {
+    pub backend: Backend,
+    pub firmware: Firmware,
+    pub system_id: u8,
+    /// Parameter files, relative to the scenario file.
+    #[serde(default)]
+    pub params: Vec<PathBuf>,
+    /// Metres forward and to the right of home, in place of the place in the row.
+    pub offset: Option<[f64; 2]>,
+}
+
+/// Where a vehicle starts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placement {
+    pub lat: f64,
+    pub lon: f64,
+    pub alt_amsl: f32,
+    pub heading_deg: f32,
+}
+
+impl Scenario {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let s: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut ids: Vec<u8> = s.vehicles.iter().map(|v| v.system_id).collect();
+        ids.sort_unstable();
+        if ids.contains(&0) {
+            return Err("system_id 0 is not a vehicle".into());
+        }
+        if ids.windows(2).any(|w| w[0] == w[1]) {
+            return Err("two vehicles have the same system_id".into());
+        }
+        Ok(s)
+    }
+
+    /// The start of vehicle `index`: by default in a row to the right of the heading, `spacing` apart.
+    pub fn placement(&self, index: usize) -> Placement {
+        let w = &self.world;
+        let [forward, right] = self.vehicles[index].offset.unwrap_or([0.0, index as f64 * w.spacing]);
+        let h = (w.heading as f64).to_radians();
+        let north = forward * h.cos() - right * h.sin();
+        let east = forward * h.sin() + right * h.cos();
+        Placement {
+            lat: w.home[0] + north / METERS_PER_DEG,
+            lon: w.home[1] + east / (METERS_PER_DEG * w.home[0].to_radians().cos()),
+            alt_amsl: w.altitude,
+            heading_deg: w.heading,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_scenario_puts_a_row_to_the_right() {
+        let s = Scenario::parse(include_str!("../scenarios/dortmund-x500.toml")).expect("parses");
+        assert_eq!(s.vehicles.len(), 3);
+        let (a, c) = (s.placement(0), s.placement(2));
+        // Facing north, right is east: same latitude, 10 m further east.
+        assert!((a.lat - c.lat).abs() < 1e-9);
+        let east = (c.lon - a.lon) * METERS_PER_DEG * a.lat.to_radians().cos();
+        assert!((east - 10.0).abs() < 1e-6, "{east}");
+    }
+
+    #[test]
+    fn offset_turns_with_the_heading() {
+        let text = r#"
+            [world]
+            home = [0.0, 0.0]
+            heading = 90.0
+            [[vehicle]]
+            backend = "lite"
+            firmware = "px4"
+            system_id = 7
+            offset = [10.0, 0.0]
+        "#;
+        let p = Scenario::parse(text).expect("parses").placement(0);
+        // Facing east, forward is east.
+        assert!(p.lat.abs() < 1e-9);
+        assert!((p.lon * METERS_PER_DEG - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejects_bad_scenarios() {
+        let two = "[world]\nhome=[0.0,0.0]\n[[vehicle]]\nbackend=\"lite\"\nfirmware=\"px4\"\nsystem_id=1\n";
+        let vehicle = &two[two.find("[[vehicle]]").unwrap_or(0)..];
+        assert!(Scenario::parse(&format!("{two}{vehicle}")).is_err(), "same system_id");
+        assert!(Scenario::parse(&two.replace("system_id=1", "system_id=0")).is_err());
+        assert!(Scenario::parse(&two.replace("lite", "gazebo")).is_err());
+        assert!(Scenario::parse(&format!("{two}colour=1\n")).is_err(), "unknown key");
+    }
+}
