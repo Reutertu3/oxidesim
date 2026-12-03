@@ -1,0 +1,77 @@
+# Builds the release packages when a tag v<version> is pushed, for example: git tag v0.2.0 && git push --tags
+# Linux: an AppImage. Windows: a portable exe without a runtime DLL. Both open the 3D view.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    # The oldest supported runner, so that the AppImage runs on older glibc versions.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag agrees with Cargo.toml
+        run: test "$GITHUB_REF_NAME" = "v$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev libudev-dev
+      - run: cargo build --release --locked
+      - name: AppImage
+        run: |
+          mkdir -p AppDir/usr/bin
+          cp target/release/oxidesim AppDir/usr/bin/
+          ln -s usr/bin/oxidesim AppDir/AppRun
+          cat > AppDir/oxidesim.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=OxideSim
+          Comment=Simulated MAVLink vehicles in 3D for ground stations
+          Exec=oxidesim
+          Icon=oxidesim
+          Terminal=false
+          Categories=Development;
+          EOF
+          cat > AppDir/oxidesim.svg <<'EOF'
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="#b7472a"/><path d="M14 14L50 50M50 14L14 50" stroke="#fff" stroke-width="5"/><g fill="none" stroke="#fff" stroke-width="3"><circle cx="14" cy="14" r="8"/><circle cx="50" cy="14" r="8"/><circle cx="14" cy="50" r="8"/><circle cx="50" cy="50" r="8"/></g></svg>
+          EOF
+          curl -fsSLo appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool AppDir "oxidesim-$GITHUB_REF_NAME-x86_64.AppImage"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: "*.AppImage"
+
+  windows:
+    runs-on: windows-latest
+    env:
+      # Links the C runtime into the exe: it runs without the Visual C++ redistributable.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: cp target/release/oxidesim.exe "oxidesim-$GITHUB_REF_NAME-windows-x86_64.exe"
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: "*.exe"
+
+  release:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes *.AppImage *.exe
+        env:
+          GH_TOKEN: ${{ github.token }}
