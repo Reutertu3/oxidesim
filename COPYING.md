@@ -14,6 +14,11 @@ BSD-3-Clause, MIT or Apache 2.0 licence. Do not use code that has only the GPL l
 The files in `assets/ardupilot` are original work. Do not copy parameter files or frame models from the
 ArduPilot repository into them: ArduPilot has only the GPL licence.
 
+## Fonts and design
+
+The B612 fonts in `assets/fonts` have the SIL Open Font License 1.1 (`assets/fonts/OFL.txt`). The design tokens in
+`src/theme.rs` come from OxideGroundControl, which has the same licences.
+
 ## Programs that OxideSim starts
 
 OxideSim starts the ArduPilot SITL as a separate program and does not contain ArduPilot code. ArduPilot has the

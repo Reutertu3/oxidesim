@@ -21,11 +21,11 @@ Read [README.md](README.md) and [TODO.md](TODO.md).
 
 ```sh
 cargo test && cargo clippy --all-targets
-cargo run --release -- run      # needs an ArduCopter SITL binary, refer to README.md
+cargo run --release             # opens the 3D view, needs an ArduCopter SITL binary, refer to README.md
 ```
 
 To examine vehicles without a ground station window, send them to a test port (for example 14560, set `gcs` in a
-copy of the scenario). Do not use port 14550 for tests: the ground station of the user listens there.
+copy of the scenario). Use `--headless` when no window is necessary. Do not use port 14550 for tests: the ground station of the user listens there.
 
 ## Layout
 
@@ -33,6 +33,12 @@ copy of the scenario). Do not use port 14550 for tests: the ground station of th
 - `src/scenario.rs`: the TOML scenario and the start positions.
 - `src/ardupilot.rs`: the ArduCopter SITL processes and their work directories.
 - `src/lite.rs`: the Lite vehicle (a MAVLink protocol model without physics).
+- `src/fleet.rs`: the running vehicles. `Fleet::sync` starts, stops and restarts them to agree with the scenario.
+- `src/telemetry.rs`: the MAVLink that the vehicles send to the window (position, attitude, mode, messages).
+- `src/view.rs`: the window (Bevy): the 3D scene, the camera, the editing with the mouse.
+- `src/ui.rs`: the panels (egui) and the settings of the user.
+- `src/theme.rs`: the design tokens, from OxideGroundControl. Refer to DESIGN.md.
+- `src/map.rs`: the map tiles on the ground (optional, Settings).
 - `assets/ardupilot`: the X500 frame model and the defaults. The binary contains them.
 
 ## Facts about ArduPilot SITL
@@ -45,6 +51,7 @@ copy of the scenario). Do not use port 14550 for tests: the ground station of th
 - ArduPilot does not arm when an accelerometer offset is exactly zero. Thus, the defaults set 0.001.
 - Instance `-I n` adds 10 × n to all ports. Each vehicle has its own instance.
 - Arming is possible approximately 40 s after the start, when the EKF uses GPS.
+- The stream rates are `MAVn_*` parameters (Copter 4.7), not `SRn_*`. `serial0` is `MAV1`, `serial1` is `MAV2`.
 
 ## Commits
 

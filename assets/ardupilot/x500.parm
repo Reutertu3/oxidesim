@@ -45,3 +45,8 @@ WPNAV_SPEED 800
 WPNAV_SPEED_UP 500
 WPNAV_SPEED_DN 300
 RTL_ALT 3000
+
+# Telemetry on serial1 for the 3D view of OxideSim: position and attitude at 10 Hz.
+SERIAL1_PROTOCOL 2
+MAV2_POSITION 10
+MAV2_EXTRA1 10

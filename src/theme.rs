@@ -1,0 +1,391 @@
+//! Design tokens and shared widgets, from OxideGroundControl (`src/ui/theme.rs`). DESIGN.md of OxideGroundControl
+//! documents the values. DESIGN.md of OxideSim gives the values that only OxideSim uses.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use bevy_egui::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin, RichText, Shadow,
+    Stroke, TextStyle, Vec2,
+};
+use mavlink::dialects::ardupilotmega::MavSeverity;
+
+const fn hex(rgb: u32) -> Color32 {
+    Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
+/// The colour roles of one theme. DESIGN.md gives the values and the measured contrast.
+pub struct Palette {
+    pub surface: Color32,
+    pub raised: Color32,
+    pub hover: Color32,
+    pub pressed: Color32,
+    pub hairline: Color32,
+    pub control_stroke: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub command: Color32,
+    pub command_fill: Color32,
+    pub on_command: Color32,
+    pub engaged: Color32,
+    pub caution: Color32,
+    pub warning: Color32,
+    pub field: Color32,
+}
+
+pub const DARK: Palette = Palette {
+    surface: Color32::from_rgba_premultiplied(39, 39, 32, 235),
+    raised: hex(0x36352D),
+    hover: hex(0x424137),
+    pressed: hex(0x4E4C41),
+    hairline: hex(0x3D3C33),
+    control_stroke: hex(0x8C8778),
+    text: hex(0xF7EDDC),
+    muted: hex(0xB8AE9C),
+    command: hex(0xF29C72),
+    command_fill: hex(0xB34C2A),
+    on_command: hex(0xF7EDDC),
+    engaged: hex(0xABBD86),
+    caution: hex(0xF0B24A),
+    warning: hex(0xFF7370),
+    field: hex(0x0B0F13),
+};
+
+pub const LIGHT: Palette = Palette {
+    surface: Color32::from_rgba_premultiplied(227, 218, 203, 235),
+    raised: hex(0xEDE1CA),
+    hover: hex(0xE4D6BC),
+    pressed: hex(0xD9C9AC),
+    hairline: hex(0xDCCFB7),
+    control_stroke: hex(0x7A7465),
+    text: hex(0x2A2A23),
+    muted: hex(0x5C574B),
+    command: hex(0x9A3B1C),
+    command_fill: hex(0xB34C2A),
+    on_command: hex(0xF7EDDC),
+    engaged: hex(0x4E5B33),
+    caution: hex(0x8A5700),
+    warning: hex(0xB0241D),
+    field: hex(0xFFFAF1),
+};
+
+static LIGHT_THEME: AtomicBool = AtomicBool::new(false);
+
+pub fn palette() -> &'static Palette {
+    if LIGHT_THEME.load(Ordering::Relaxed) {
+        &LIGHT
+    } else {
+        &DARK
+    }
+}
+
+macro_rules! roles {
+    ($($role:ident),*) => {
+        $(pub fn $role() -> Color32 {
+            palette().$role
+        })*
+    };
+}
+roles!(
+    surface,
+    hairline,
+    text,
+    muted,
+    command,
+    command_fill,
+    on_command,
+    engaged,
+    caution,
+    warning
+);
+
+// The 3D scene. It is the same in both themes, as the map in OxideGroundControl.
+pub const SCENE_SKY: u32 = 0xA9B0A8;
+pub const SCENE_GROUND: u32 = 0x55613F;
+pub const SCENE_GRID: u32 = 0xF7EDDC;
+pub const SCENE_AIRFRAME: u32 = 0x2A2A23;
+pub const SCENE_ROTOR: u32 = 0x4E4C41;
+pub const SCENE_NOSE: u32 = 0xB34C2A;
+/// The start position of a vehicle, and of the selected vehicle.
+pub const SCENE_PUCK: u32 = 0xF7EDDC;
+pub const SCENE_PUCK_SELECTED: u32 = 0xB34C2A;
+/// The mission route: `command` of the dark palette, as the route in OxideGroundControl.
+pub const SCENE_ROUTE: u32 = 0xF29C72;
+/// The path colours, one for each vehicle in sequence.
+pub const SCENE_PATHS: [u32; 5] = [0xF29C72, 0xF0B24A, 0xABBD86, 0xF7EDDC, 0xB8AE9C];
+
+// Spacing.
+pub const SPACE_1: f32 = 4.0;
+pub const SPACE_2: f32 = 8.0;
+pub const SPACE_3: f32 = 12.0;
+pub const SPACE_4: f32 = 16.0;
+pub const EDGE: f32 = SPACE_3;
+pub const BAR_HEIGHT: f32 = 48.0;
+
+// Radii.
+pub const RADIUS_CONTROL: u8 = 2;
+pub const RADIUS_PANEL: u8 = 4;
+
+// Type scale.
+pub const TYPE_TITLE: f32 = 18.0;
+pub const TYPE_BODY: f32 = 14.0;
+pub const TYPE_DATA: f32 = 14.0;
+pub const TYPE_CAPTION: f32 = 12.0;
+
+pub const CONTROL_HEIGHT: f32 = 28.0;
+pub const CHIP_HEIGHT: f32 = 22.0;
+
+const BOLD: &str = "bold";
+
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let mut add = |name: &str, bytes: &'static [u8]| {
+        fonts
+            .font_data
+            .insert(name.into(), Arc::new(FontData::from_static(bytes)));
+    };
+    add("b612", include_bytes!("../assets/fonts/B612-Regular.ttf"));
+    add("b612-bold", include_bytes!("../assets/fonts/B612-Bold.ttf"));
+    add("b612-mono", include_bytes!("../assets/fonts/B612Mono-Regular.ttf"));
+    // egui's own fonts stay behind B612 for the symbols it lacks.
+    let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
+    proportional.insert(0, "b612".into());
+    let mut bold = proportional.clone();
+    bold[0] = "b612-bold".into();
+    fonts.families.insert(FontFamily::Name(BOLD.into()), bold);
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .insert(0, "b612-mono".into());
+    ctx.set_fonts(fonts);
+}
+
+/// The styles use the bold family of `install_fonts`. Call it from the frame after `install_fonts`: egui uses new
+/// fonts only from the next frame, and text with a missing family panics.
+pub fn install(ctx: &egui::Context) {
+    ctx.all_styles_mut(|style| {
+        style.text_styles = [
+            (TextStyle::Small, FontId::proportional(TYPE_CAPTION)),
+            (TextStyle::Body, FontId::proportional(TYPE_BODY)),
+            (TextStyle::Button, FontId::proportional(TYPE_BODY)),
+            (
+                TextStyle::Heading,
+                FontId::new(TYPE_TITLE, FontFamily::Name(BOLD.into())),
+            ),
+            (TextStyle::Monospace, FontId::monospace(TYPE_DATA)),
+        ]
+        .into();
+        style.animation_time = 0.08;
+
+        let s = &mut style.spacing;
+        s.item_spacing = Vec2::splat(SPACE_2);
+        s.button_padding = Vec2::new(SPACE_3, SPACE_1);
+        s.interact_size = Vec2::new(40.0, CONTROL_HEIGHT);
+        s.window_margin = Margin::same(SPACE_4 as i8);
+        s.menu_margin = Margin::same(SPACE_2 as i8);
+        s.indent = SPACE_4;
+        s.scroll = egui::style::ScrollStyle::thin();
+    });
+    set_light(ctx, LIGHT_THEME.load(Ordering::Relaxed));
+}
+
+/// Selects the light or the dark palette for all panels and widgets.
+pub fn set_light(ctx: &egui::Context, light: bool) {
+    LIGHT_THEME.store(light, Ordering::Relaxed);
+    let p = palette();
+    ctx.all_styles_mut(|style| {
+        style.visuals.dark_mode = !light;
+        let v = &mut style.visuals;
+        v.panel_fill = p.surface;
+        v.window_fill = p.surface;
+        v.window_stroke = Stroke::new(1.0, p.hairline);
+        v.window_corner_radius = CornerRadius::same(RADIUS_PANEL);
+        v.menu_corner_radius = CornerRadius::same(RADIUS_PANEL);
+        v.window_shadow = panel_shadow();
+        v.popup_shadow = Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_black_alpha(100),
+        };
+        v.extreme_bg_color = p.field;
+        v.faint_bg_color = p.raised;
+        v.selection.bg_fill = p.command_fill;
+        v.selection.stroke = Stroke::new(1.0, p.on_command);
+        v.hyperlink_color = p.command;
+        v.text_cursor.stroke = Stroke::new(2.0, p.command);
+
+        let w = &mut v.widgets;
+        w.noninteractive.bg_stroke = Stroke::new(1.0, p.hairline);
+        w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+        w.noninteractive.corner_radius = CornerRadius::same(RADIUS_CONTROL);
+        for (state, fill, stroke) in [
+            (&mut w.inactive, p.raised, p.control_stroke),
+            (&mut w.hovered, p.hover, p.muted),
+            (&mut w.active, p.pressed, p.text),
+            (&mut w.open, p.hover, p.muted),
+        ] {
+            state.corner_radius = CornerRadius::same(RADIUS_CONTROL);
+            state.weak_bg_fill = fill;
+            state.bg_fill = fill;
+            state.bg_stroke = Stroke::new(1.0, stroke);
+            state.fg_stroke = Stroke::new(1.0, p.text);
+            state.expansion = 0.0;
+        }
+    });
+}
+
+fn panel_shadow() -> Shadow {
+    Shadow {
+        offset: [0, 6],
+        blur: 20,
+        spread: 0,
+        color: Color32::from_black_alpha(102),
+    }
+}
+
+pub fn panel() -> Frame {
+    Frame::new()
+        .fill(surface())
+        .stroke(Stroke::new(1.0, hairline()))
+        .corner_radius(RADIUS_PANEL)
+        .inner_margin(Margin::same(SPACE_4 as i8))
+        .shadow(panel_shadow())
+}
+
+/// A floating panel anchored to the screen.
+pub fn card<R>(
+    ctx: &egui::Context,
+    id: &str,
+    anchor: egui::Align2,
+    offset: [f32; 2],
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    egui::Area::new(egui::Id::new(id))
+        .anchor(anchor, offset)
+        .show(ctx, |ui| panel().show(ui, add).inner)
+        .inner
+}
+
+/// The bar docked across the top edge.
+pub fn top_bar(ctx: &egui::Context, add: impl FnOnce(&mut egui::Ui)) {
+    let width = ctx.content_rect().width();
+    let bar = egui::Area::new(egui::Id::new("top_bar"))
+        .fixed_pos([0.0, 0.0])
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(surface())
+                .inner_margin(Margin::symmetric(SPACE_4 as i8, 0))
+                .show(ui, |ui| {
+                    ui.set_width(width - 2.0 * SPACE_4);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.vertical(add);
+                });
+            let r = ui.min_rect();
+            ui.painter()
+                .hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, hairline()));
+        });
+    let height = bar.response.rect.height();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("top_bar_height"), height));
+}
+
+/// One row of the top bar, `BAR_HEIGHT` high. A wrapping row grows by a row height for each line.
+pub fn bar_row<R>(ui: &mut egui::Ui, wrap: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    let layout = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(wrap);
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), BAR_HEIGHT), layout, |ui| {
+        ui.set_min_height(BAR_HEIGHT);
+        if wrap {
+            ui.spacing_mut().item_spacing.y = SPACE_2;
+        }
+        add(ui)
+    })
+}
+
+/// Where the panels start: below the top bar, which has one or more rows.
+pub fn content_top(ctx: &egui::Context) -> f32 {
+    ctx.data(|d| d.get_temp(egui::Id::new("top_bar_height")))
+        .unwrap_or(BAR_HEIGHT)
+        + EDGE
+}
+
+pub fn title(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).heading());
+}
+
+pub fn caption(text: impl Into<String>) -> RichText {
+    RichText::new(text).size(TYPE_CAPTION).color(muted())
+}
+
+/// A number or measurement. B612 figures are tabular.
+pub fn data(text: impl Into<String>) -> RichText {
+    RichText::new(text).size(TYPE_DATA)
+}
+
+pub fn primary(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).color(on_command())).fill(command_fill())
+}
+
+/// A state annunciator: coloured text in a frame of the same colour, sized to its text.
+pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let galley = egui::WidgetText::from(RichText::new(text).color(color)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Body,
+    );
+    let size = Vec2::new(galley.size().x + 2.0 * SPACE_2, CHIP_HEIGHT);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        RADIUS_CONTROL,
+        color.gamma_multiply(0.10),
+        Stroke::new(1.0, color),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.center() - galley.size() / 2.0, galley, color);
+}
+
+/// A caption above its value.
+pub fn readout(ui: &mut egui::Ui, caption_text: &str, value: impl Into<egui::WidgetText>) {
+    ui.vertical(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.label(caption(caption_text));
+        ui.label(value);
+    });
+}
+
+pub fn severity_color(severity: MavSeverity) -> Color32 {
+    match severity {
+        MavSeverity::MAV_SEVERITY_EMERGENCY
+        | MavSeverity::MAV_SEVERITY_ALERT
+        | MavSeverity::MAV_SEVERITY_CRITICAL
+        | MavSeverity::MAV_SEVERITY_ERROR => warning(),
+        MavSeverity::MAV_SEVERITY_WARNING => caution(),
+        MavSeverity::MAV_SEVERITY_DEBUG => muted(),
+        _ => text(),
+    }
+}
+
+/// The level word of a message that needs attention, for the message list.
+pub fn severity_word(severity: MavSeverity) -> Option<&'static str> {
+    match severity {
+        MavSeverity::MAV_SEVERITY_EMERGENCY => Some("EMERGENCY"),
+        MavSeverity::MAV_SEVERITY_ALERT => Some("ALERT"),
+        MavSeverity::MAV_SEVERITY_CRITICAL => Some("CRITICAL"),
+        MavSeverity::MAV_SEVERITY_ERROR => Some("ERROR"),
+        MavSeverity::MAV_SEVERITY_WARNING => Some("WARNING"),
+        _ => None,
+    }
+}
+
+/// The non-colour cue for messages at warning level or higher.
+pub fn severity_prefix(severity: MavSeverity) -> &'static str {
+    if severity as u8 <= MavSeverity::MAV_SEVERITY_WARNING as u8 {
+        "⚠ "
+    } else {
+        ""
+    }
+}

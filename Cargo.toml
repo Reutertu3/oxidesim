@@ -11,6 +11,20 @@ ctrlc = { version = "3", features = ["termination"] }
 mavlink = { version = "0.21.0", features = ["mav2-message-extensions"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
+bevy = { version = "0.20.1", default-features = false, features = [
+    "3d_bevy_render",
+    "default_app",
+    "std",
+    "multi_threaded",
+    "bevy_winit",
+    "x11",
+    "wayland",
+    "mesh_picking",
+] }
+bevy_egui = { version = "0.43.1", default-features = false, features = ["render", "default_fonts"] }
+rfd = "0.18.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ureq = "3.5"
 
 [profile.release]
 strip = true

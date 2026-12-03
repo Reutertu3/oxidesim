@@ -801,16 +801,20 @@ fn adsb(home: (f64, f64), amsl: f32, icao: u32, callsign: &str, angle: f32, radi
 }
 
 /// Runs one vehicle on its own connection until `stop` is set. It flies `speed_factor` of the commanded speed,
-/// as with a head wind.
+/// as with a head wind. `view` gets a copy of the telemetry.
 pub fn run(
     address: &str,
     sysid: u32,
     ardupilot: bool,
     at: Placement,
     speed_factor: f64,
+    view: Option<std::net::SocketAddr>,
     stop: &AtomicBool,
 ) -> std::io::Result<()> {
     let conn = mavlink::connect::<MavMessage>(address)?;
+    let view = view
+        .map(|a| mavlink::connect::<MavMessage>(&format!("udpout:{a}")))
+        .transpose()?;
     let mut header = mavlink::MavHeader {
         system_id: sysid,
         component_id: 1,
@@ -832,14 +836,17 @@ pub fn run(
     let mut last_tick = Instant::now();
     let mut greeted = false;
     while !stop.load(Ordering::Relaxed) {
-        while let Ok((_, msg)) = conn.try_recv() {
-            // The ground station sends to all vehicles; each one answers only its own messages.
-            if msg.target_system_id().is_some_and(|t| t != 0 && t as u32 != sysid) {
-                continue;
-            }
-            for reply in sim.handle(msg) {
-                let _ = conn.send(&header, &reply);
-                header.sequence = header.sequence.wrapping_add(1);
+        // The window of OxideSim asks for the mission and home on its own link.
+        for link in std::iter::once(&conn).chain(view.as_ref()) {
+            while let Ok((_, msg)) = link.try_recv() {
+                // The ground station sends to all vehicles; each one answers only its own messages.
+                if msg.target_system_id().is_some_and(|t| t != 0 && t as u32 != sysid) {
+                    continue;
+                }
+                for reply in sim.handle(msg) {
+                    let _ = link.send(&header, &reply);
+                    header.sequence = header.sequence.wrapping_add(1);
+                }
             }
         }
         let dt = last_tick.elapsed().as_secs_f64();
@@ -863,6 +870,9 @@ pub fn run(
         }
         for msg in out {
             let _ = conn.send(&header, &msg);
+            if let Some(view) = &view {
+                let _ = view.send(&header, &msg);
+            }
             header.sequence = header.sequence.wrapping_add(1);
         }
         std::thread::sleep(Duration::from_millis(50));

@@ -2,11 +2,11 @@
 
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-const METERS_PER_DEG: f64 = 111_320.0;
+pub const METERS_PER_DEG: f64 = 111_320.0;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
     pub world: World,
@@ -14,7 +14,7 @@ pub struct Scenario {
     pub vehicles: Vec<Vehicle>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct World {
     /// Latitude and longitude of the first vehicle, in degrees.
@@ -41,31 +41,35 @@ fn speedup() -> f32 {
     1.0
 }
 
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
     Sitl,
     Lite,
 }
 
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Firmware {
     Ardupilot,
     Px4,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Vehicle {
     pub backend: Backend,
     pub firmware: Firmware,
     pub system_id: u8,
     /// Parameter files, relative to the scenario file.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<PathBuf>,
     /// Metres forward and to the right of home, in place of the place in the row.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<[f64; 2]>,
+    /// Degrees from north, in place of the heading of the world.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading: Option<f32>,
 }
 
 /// Where a vehicle starts.
@@ -91,10 +95,52 @@ impl Scenario {
         Ok(s)
     }
 
+    pub fn to_toml(&self) -> Result<String, String> {
+        toml::to_string(self).map_err(|e| e.to_string())
+    }
+
+    /// The lowest system ID that no vehicle uses.
+    pub fn free_system_id(&self) -> Option<u8> {
+        (1..=255).find(|id| self.vehicles.iter().all(|v| v.system_id != *id))
+    }
+
+    /// Writes the place in the row into each vehicle without an offset, so that a removed vehicle does not move the
+    /// others.
+    pub fn freeze_offsets(&mut self) {
+        for i in 0..self.vehicles.len() {
+            if self.vehicles[i].offset.is_none() {
+                self.vehicles[i].offset = Some(self.offset_of(i));
+            }
+        }
+    }
+
+    fn offset_of(&self, index: usize) -> [f64; 2] {
+        self.vehicles[index]
+            .offset
+            .unwrap_or([0.0, index as f64 * self.world.spacing])
+    }
+
+    /// Metres east and north of home.
+    pub fn local(&self, lat: f64, lon: f64) -> [f64; 2] {
+        let [lat0, lon0] = self.world.home;
+        [
+            (lon - lon0) * METERS_PER_DEG * lat0.to_radians().cos(),
+            (lat - lat0) * METERS_PER_DEG,
+        ]
+    }
+
+    /// Moves vehicle `index` to `east` and `north` metres from home.
+    pub fn set_local(&mut self, index: usize, [east, north]: [f64; 2]) {
+        let h = (self.world.heading as f64).to_radians();
+        let forward = north * h.cos() + east * h.sin();
+        let right = -north * h.sin() + east * h.cos();
+        self.vehicles[index].offset = Some([forward, right]);
+    }
+
     /// The start of vehicle `index`: by default in a row to the right of the heading, `spacing` apart.
     pub fn placement(&self, index: usize) -> Placement {
         let w = &self.world;
-        let [forward, right] = self.vehicles[index].offset.unwrap_or([0.0, index as f64 * w.spacing]);
+        let [forward, right] = self.offset_of(index);
         let h = (w.heading as f64).to_radians();
         let north = forward * h.cos() - right * h.sin();
         let east = forward * h.sin() + right * h.cos();
@@ -102,7 +148,7 @@ impl Scenario {
             lat: w.home[0] + north / METERS_PER_DEG,
             lon: w.home[1] + east / (METERS_PER_DEG * w.home[0].to_radians().cos()),
             alt_amsl: w.altitude,
-            heading_deg: w.heading,
+            heading_deg: self.vehicles[index].heading.unwrap_or(w.heading),
         }
     }
 }
@@ -138,6 +184,32 @@ mod tests {
         // Facing east, forward is east.
         assert!(p.lat.abs() < 1e-9);
         assert!((p.lon * METERS_PER_DEG - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn set_local_and_save_keep_the_position() {
+        let mut s = Scenario::parse(include_str!("../scenarios/dortmund-x500.toml")).expect("parses");
+        s.world.heading = 30.0;
+        s.set_local(1, [12.0, -7.0]);
+        s.vehicles[1].heading = Some(90.0);
+        let saved = Scenario::parse(&s.to_toml().expect("saves")).expect("parses again");
+        let p = saved.placement(1);
+        let [east, north] = saved.local(p.lat, p.lon);
+        assert!(
+            (east - 12.0).abs() < 1e-6 && (north + 7.0).abs() < 1e-6,
+            "{east} {north}"
+        );
+        assert_eq!(p.heading_deg, 90.0);
+    }
+
+    #[test]
+    fn freeze_offsets_keeps_the_row_when_a_vehicle_goes() {
+        let mut s = Scenario::parse(include_str!("../scenarios/dortmund-x500.toml")).expect("parses");
+        let third = s.placement(2);
+        s.freeze_offsets();
+        s.vehicles.remove(1);
+        assert_eq!(s.placement(1), third);
+        assert_eq!(s.free_system_id(), Some(2));
     }
 
     #[test]

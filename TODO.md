@@ -43,8 +43,14 @@ Phase 1 is complete (version 0.1.0): ArduCopter SITL and Lite vehicles from a sc
 
 ## 4. 3D view
 
-1. Show the vehicles, the ground and the paths in 3D. Bevy is the proposed engine.
-2. Make the view optional (a feature or a separate binary), so that the headless simulator stays small.
+The window is done: 3D scene, Edit and Run modes, vehicle list, inspector, messages, settings, editing of the
+start positions with the mouse, map tiles, missions and home, the question about unsaved changes. Open points:
+
+1. Make sure that the window operates on a Windows computer (the release exe) with Lite vehicles. CI builds and
+   tests it, but nobody ran it.
+2. Terrain: the ground is flat at the altitude of home.
+3. Ask about unsaved changes also before Open.
+4. Make an OxideSim icon. The release uses a placeholder.
 
 ## 5. Firmware and package
 
@@ -53,4 +59,5 @@ Phase 1 is complete (version 0.1.0): ArduCopter SITL and Lite vehicles from a sc
 2. Add a command that builds the firmware (`oxidesim build ardupilot`).
 3. Start OxideSim from OxideGroundControl. The ground station has no simulation of its own since 2ca921e4c.
 4. Put a pinned OxideSim binary into the OxideGroundControl release packages.
-5. Add a release workflow (Linux, Windows, macOS) and a CHANGELOG.md.
+5. The release workflow makes a Linux AppImage and a Windows portable exe. Make sure that the first release run
+   passes. Add macOS and a CHANGELOG.md.
