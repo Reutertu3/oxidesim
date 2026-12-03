@@ -51,7 +51,6 @@ Phase 1 is complete (version 0.1.0): ArduCopter SITL and Lite vehicles from a sc
 1. Download firmware builds into `~/.cache/oxidesim`, with a pinned version for each OxideSim version. Make sure
    that the licence notes of COPYING.md are obeyed.
 2. Add a command that builds the firmware (`oxidesim build ardupilot`).
-3. Start OxideSim from the Simulation tab of OxideGroundControl. Keep the Lite vehicle in the ground station until
-   OxideSim replaces it.
+3. Start OxideSim from OxideGroundControl. The ground station has no simulation of its own since 2ca921e4c.
 4. Put a pinned OxideSim binary into the OxideGroundControl release packages.
 5. Add a release workflow (Linux, Windows, macOS) and a CHANGELOG.md.
