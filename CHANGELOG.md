@@ -4,6 +4,21 @@ All important changes to OxideSim are in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The version numbers follow
 [Semantic Versioning](https://semver.org/). The text follows ASD-STE100 (Simplified Technical English).
 
+## [0.2.1] - 2026-12-05
+
+### Added
+
+- **Window:** A View menu with the scene layers (keys P, M, L, G), Undo and Redo (Ctrl+Z, Ctrl+Shift+Z), a
+  scale bar with the position below the pointer, and a messages panel that collapses. The cursor tells what a
+  press does.
+
+### Fixed
+
+- A click on a vehicle moved it. Now a click selects the vehicle, and only a drag of the selected vehicle moves
+  it. The vehicle does not jump to the pointer. A click in the start circle or near the vehicle is sufficient.
+- egui reported "Double use of widget ID" for the labels of moving vehicles.
+- A click on the number of a vehicle label did not select the vehicle.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added
@@ -50,5 +65,6 @@ All important changes to OxideSim are in this file. The format follows
 - **Headless:** `--headless` runs the vehicles without a window.
 - **Release:** A Linux AppImage and a portable Windows exe for each version tag.
 
+[0.2.1]: https://github.com/Reutertu3/oxidesim/releases/tag/v0.2.1
 [0.2.0]: https://github.com/Reutertu3/oxidesim/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Reutertu3/oxidesim/releases/tag/v0.1.0

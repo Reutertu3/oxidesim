@@ -28,27 +28,35 @@ With `--headless`, OxideSim opens no window and starts the vehicles at once. Pus
 
 ## Window
 
-- **Top bar**: Open, Save and Save as for the scenario file. Start and Stop. The view buttons. Settings.
+- **Top bar**: Open, Save and Save as for the scenario file. Undo and Redo. Start and Stop. The view buttons.
+  **View**: what the scene shows (flown paths, missions and home, labels, grid, scale and position, messages), and
+  Clear flown paths. Settings.
 - **Vehicles** (left): the vehicles of the scenario. In Run mode, also the armed state, the mode and the
   altitude. Add puts a new vehicle at the centre of the view. Remove removes the selected vehicle.
 - **Inspector** (right): the selected vehicle (system ID, backend, firmware, position, heading, parameter
   files). Without a selected vehicle: the scenario (home, ground altitude, heading, spacing, ground station,
   speed).
-- **Messages** (bottom left): the messages of OxideSim and of the vehicles.
+- **Messages** (bottom left): the messages of OxideSim and of the vehicles. **Collapse** shows only the last
+  message. **Expand** shows all.
+- **Scale and position** (bottom right): a scale bar for the centre of the view, and the latitude and longitude
+  below the pointer.
 - **Scene**: the vehicles, their start rings, their flown paths, their mission routes (rust) and their home
   positions (circle with a cross). Far from the camera, the vehicles and the rings become larger, so that they stay
-  visible.
+  visible. The cursor tells what a press does: a hand to select, a move cursor for the selected vehicle, a grab
+  cursor on its heading ring.
 
 | Input | Action |
 | --- | --- |
-| Click a vehicle or its label | Select it |
-| Drag a vehicle or its start ring | Move its start position |
+| Click a vehicle, its start circle or its label | Select it. A click does not move it. |
+| Drag the selected vehicle | Move its start position |
 | Drag the outer ring of the selected vehicle | Turn its start heading |
 | Drag the ground (left or middle button) | Move the view |
 | Drag with the right button | Turn the view |
 | Mouse wheel | Zoom |
 | F, T, Home | Focus on the selected vehicle, view from the top, reset the view |
 | Ctrl+O, Ctrl+S, Ctrl+Shift+S | Open, Save, Save as |
+| Ctrl+Z, Ctrl+Shift+Z (or Ctrl+Y) | Undo, Redo |
+| P, M, L, G | Show or hide the flown paths, the missions and home, the labels, the grid |
 | Delete, Escape | Remove the selected vehicle, clear the selection |
 
 The changes also apply in Run mode: OxideSim restarts a vehicle at its new start position or with its new
@@ -119,7 +127,7 @@ the request of the window. Settings, Scene, Missions and home: show or hide them
 
 ## Settings
 
-Settings (theme, units, map, paths, grid, labels, missions, quality, ArduCopter binary) are in
+Settings (theme, units, map, quality, ArduCopter binary, and the View menu) are in
 `~/.config/oxidesim/settings.toml` (Windows: `%APPDATA%\oxidesim\settings.toml`).
 
 ## Release packages

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub const METERS_PER_DEG: f64 = 111_320.0;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
     pub world: World,
@@ -163,6 +163,15 @@ impl Scenario {
         ]
     }
 
+    /// Latitude and longitude of the point `east` and `north` metres from home.
+    pub fn global(&self, [east, north]: [f64; 2]) -> [f64; 2] {
+        let [lat0, lon0] = self.world.home;
+        [
+            lat0 + north / METERS_PER_DEG,
+            lon0 + east / (METERS_PER_DEG * lat0.to_radians().cos()),
+        ]
+    }
+
     /// Moves vehicle `index` to `east` and `north` metres from home.
     pub fn set_local(&mut self, index: usize, [east, north]: [f64; 2]) {
         let h = (self.world.heading as f64).to_radians();
@@ -234,6 +243,14 @@ mod tests {
             "{east} {north}"
         );
         assert_eq!(p.heading_deg, 90.0);
+    }
+
+    #[test]
+    fn global_is_the_inverse_of_local() {
+        let s = Scenario::parse(include_str!("../scenarios/dortmund-x500.toml")).expect("parses");
+        let [lat, lon] = s.global([120.0, -45.0]);
+        let [east, north] = s.local(lat, lon);
+        assert!((east - 120.0).abs() < 1e-6 && (north + 45.0).abs() < 1e-6);
     }
 
     #[test]

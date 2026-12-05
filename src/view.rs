@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use bevy::ecs::system::NonSendMarker;
 use bevy::input::mouse::{AccumulatedMouseMotion, MouseScrollUnit, MouseWheel};
-use bevy::picking::mesh_picking::ray_cast::{MeshRayCast, MeshRayCastSettings};
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowCloseRequested};
 use bevy::winit::{UpdateMode, WinitSettings};
@@ -66,6 +65,18 @@ impl Sim {
     }
 }
 
+#[cfg(test)]
+impl Sim {
+    pub fn for_test() -> Self {
+        Self {
+            fleet: Fleet::new(None),
+            running: false,
+            sky: Arc::default(),
+            stop: Arc::default(),
+        }
+    }
+}
+
 #[derive(Resource, Default)]
 pub struct Selected(pub Option<u8>);
 
@@ -112,11 +123,35 @@ enum Grab {
     /// The ground point that stays below the pointer, and the pointer position at the press.
     Pan(Vec3, Vec2),
     Orbit,
-    Move(u8),
+    /// The selected vehicle: its start position minus the ground point at the press, and the pointer position at the
+    /// press. It moves only after the pointer moved `DRAG_PIXELS`, so that a click does not move it.
+    Move {
+        id: u8,
+        offset: Vec3,
+        from: Vec2,
+        dragging: bool,
+    },
     Heading(u8),
 }
 
-/// A part that the pointer can grab. `ring` is the heading handle of the selected vehicle.
+/// A pointer movement shorter than this is a click, not a drag.
+const DRAG_PIXELS: f32 = 4.0;
+/// A vehicle is hit within this distance on the screen, also when its start circle is smaller.
+const PICK_PIXELS: f32 = 24.0;
+
+/// What a click hits in the scene.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Hit {
+    Vehicle(u8),
+    /// The heading ring of the selected vehicle.
+    Ring(u8),
+}
+
+/// The cursor that the scene asks for: what a press at the pointer does.
+#[derive(Resource, Default)]
+pub struct PointerHint(pub Option<bevy_egui::egui::CursorIcon>);
+
+/// The vehicle that a scene part shows. `ring` is the heading handle of the selected vehicle.
 #[derive(Component)]
 struct Pick {
     sysid: u8,
@@ -215,6 +250,7 @@ pub fn run(scenario: Scenario, path: Option<PathBuf>, stop: Arc<AtomicBool>) {
         .init_resource::<Shown>()
         .init_resource::<UiState>()
         .init_resource::<Grab>()
+        .init_resource::<PointerHint>()
         .init_resource::<MapState>()
         .add_systems(Startup, setup)
         .add_systems(
@@ -308,25 +344,91 @@ fn start_of(s: &Scenario, index: usize) -> (Vec3, f32) {
     (Vec3::new(east as f32, 0.0, -north as f32), p.heading_deg.to_radians())
 }
 
-fn ground_under_pointer(window: &Window, camera: &Camera, transform: &GlobalTransform) -> Option<(Ray3d, Vec3)> {
-    let ray = camera.viewport_to_world(transform, window.cursor_position()?).ok()?;
+pub fn ground_at(camera: &Camera, transform: &GlobalTransform, cursor: Vec2) -> Option<Vec3> {
+    let ray = camera.viewport_to_world(transform, cursor).ok()?;
     let distance = ray.intersect_plane(Vec3::ZERO, InfinitePlane3d::new(Vec3::Y))?;
-    Some((ray, ray.get_point(distance)))
+    Some(ray.get_point(distance))
 }
 
-/// A press starts a grab: a vehicle or its heading handle under the pointer, else the camera.
+fn ground_under_pointer(window: &Window, camera: &Camera, transform: &GlobalTransform) -> Option<Vec3> {
+    ground_at(camera, transform, window.cursor_position()?)
+}
+
+/// The size of the vehicle markers at `at`: the real size near the camera, the same size on the screen further away.
+pub fn marker_scale(eye: Vec3, at: Vec3) -> f32 {
+    (eye.distance(at) / 25.0).max(1.0)
+}
+
+/// What a click at `cursor` hits: first a start circle under the pointer, then the heading ring of the selected
+/// vehicle, then the vehicle nearest to the pointer on the screen within `PICK_PIXELS`. `project` gives the point on
+/// the screen of a point in the scene.
+fn hit_test(
+    cursor: Vec2,
+    ground: Option<Vec3>,
+    eye: Vec3,
+    shown: &Shown,
+    selected: Option<u8>,
+    project: impl Fn(Vec3) -> Option<Vec2>,
+) -> Option<Hit> {
+    // Distance from the centre in units of the marker size: the start circle has radius 0.6, the ring 0.72 to 0.96.
+    let on_ground = |at: Vec3| ground.map(|g| g.distance(at.with_y(0.0)) / marker_scale(eye, at));
+    if let Some((&id, _)) = shown
+        .0
+        .iter()
+        .filter_map(|v| Some((v, on_ground(v.1.start)?)))
+        .filter(|(_, d)| *d <= 0.6)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(v, _)| v)
+    {
+        return Some(Hit::Vehicle(id));
+    }
+    if let Some(id) = selected
+        && let Some(p) = shown.0.get(&id)
+        && on_ground(p.start).is_some_and(|d| (0.6..1.15).contains(&d))
+    {
+        return Some(Hit::Ring(id));
+    }
+    shown
+        .0
+        .iter()
+        .flat_map(|(&id, p)| [(id, p.position), (id, p.start)])
+        .filter_map(|(id, at)| Some((id, project(at)?.distance(cursor))))
+        .filter(|(_, d)| *d <= PICK_PIXELS)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(id, _)| Hit::Vehicle(id))
+}
+
+/// What a left press on `hit` does. A vehicle that is not selected becomes selected; only a selected vehicle moves.
+fn left_press(hit: Option<Hit>, selected: &mut Selected, ground: Vec3, cursor: Vec2, shown: &Shown) -> Grab {
+    match hit {
+        Some(Hit::Ring(id)) => Grab::Heading(id),
+        Some(Hit::Vehicle(id)) if selected.0 == Some(id) => Grab::Move {
+            id,
+            offset: shown.0.get(&id).map_or(Vec3::ZERO, |p| p.start - ground),
+            from: cursor,
+            dragging: false,
+        },
+        Some(Hit::Vehicle(id)) => {
+            selected.0 = Some(id);
+            Grab::None
+        }
+        None => Grab::Pan(ground, cursor),
+    }
+}
+
+/// A press starts a grab: a vehicle or its heading handle under the pointer, else the camera. Also sets the cursor
+/// that tells what a press does.
 #[allow(clippy::too_many_arguments)]
 fn press(
     mouse: Res<ButtonInput<MouseButton>>,
     mut wheel: MessageReader<MouseWheel>,
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform, &mut OrbitCam)>,
-    mut ray_cast: MeshRayCast,
-    picks: Query<&Pick>,
-    parents: Query<&ChildOf>,
+    shown: Res<Shown>,
     mut grab: ResMut<Grab>,
     mut selected: ResMut<Selected>,
     mut state: ResMut<UiState>,
+    mut hint: ResMut<PointerHint>,
 ) {
     let (camera, transform, mut cam) = camera.into_inner();
     let zoom: f32 = wheel
@@ -338,36 +440,39 @@ fn press(
         .sum();
     cam.distance = (cam.distance * 0.85_f32.powf(zoom)).clamp(1.5, 3000.0);
 
-    let Some((ray, ground)) = ground_under_pointer(&window, camera, transform) else {
+    let (Some(cursor), Some(ground)) = (
+        window.cursor_position(),
+        ground_under_pointer(&window, camera, transform),
+    ) else {
         return;
+    };
+    let project = |at: Vec3| camera.world_to_viewport(transform, at).ok();
+    let hit = hit_test(
+        cursor,
+        Some(ground),
+        transform.translation(),
+        &shown,
+        selected.0,
+        project,
+    );
+    use bevy_egui::egui::CursorIcon as Icon;
+    hint.0 = match (&*grab, hit) {
+        (Grab::Move { dragging: true, .. } | Grab::Heading(_), _) => Some(Icon::Grabbing),
+        (Grab::None, Some(Hit::Ring(_))) => Some(Icon::Grab),
+        (Grab::None, Some(Hit::Vehicle(id))) if selected.0 == Some(id) => Some(Icon::Move),
+        (Grab::None, Some(Hit::Vehicle(_))) => Some(Icon::PointingHand),
+        _ => None,
     };
     if mouse.just_pressed(MouseButton::Right) {
         *grab = Grab::Orbit;
     } else if mouse.just_pressed(MouseButton::Middle) {
-        *grab = Grab::Pan(ground, window.cursor_position().unwrap_or_default());
+        *grab = Grab::Pan(ground, cursor);
         state.follow = false;
     } else if mouse.just_pressed(MouseButton::Left) {
-        let hit = ray_cast
-            .cast_ray(ray, &MeshRayCastSettings::default())
-            .first()
-            .map(|(e, _)| *e);
-        // The hit mesh can be a child of the part, as the arms of a model.
-        let pick = hit.and_then(|e| {
-            std::iter::once(e)
-                .chain(parents.iter_ancestors(e))
-                .find_map(|e| picks.get(e).ok())
-        });
-        *grab = match pick {
-            Some(p) if p.ring => Grab::Heading(p.sysid),
-            Some(p) => {
-                selected.0 = Some(p.sysid);
-                Grab::Move(p.sysid)
-            }
-            None => {
-                state.follow = false;
-                Grab::Pan(ground, window.cursor_position().unwrap_or_default())
-            }
-        };
+        *grab = left_press(hit, &mut selected, ground, cursor, &shown);
+        if matches!(*grab, Grab::Pan(..)) {
+            state.follow = false;
+        }
     }
 }
 
@@ -382,7 +487,14 @@ fn hold(
     mut selected: ResMut<Selected>,
 ) {
     let (camera, transform, mut cam) = camera.into_inner();
-    let ground = ground_under_pointer(&window, camera, transform).map(|(_, g)| g);
+    let ground = ground_under_pointer(&window, camera, transform);
+    if let Grab::Move { from, dragging, .. } = &mut *grab
+        && !*dragging
+    {
+        *dragging = window
+            .cursor_position()
+            .is_some_and(|c| c.distance(*from) >= DRAG_PIXELS);
+    }
     apply_grab(&grab, ground, motion.delta, &mut cam, &mut doc);
     if mouse.get_just_released().next().is_some()
         && !mouse.any_pressed([MouseButton::Left, MouseButton::Right, MouseButton::Middle])
@@ -406,9 +518,18 @@ fn apply_grab(grab: &Grab, ground: Option<Vec3>, delta: Vec2, cam: &mut OrbitCam
             cam.yaw -= delta.x * 0.005;
             cam.pitch = (cam.pitch + delta.y * 0.005).clamp(0.05, OrbitCam::PITCH_TOP);
         }
-        (Grab::Move(id), Some(now)) => {
+        (
+            Grab::Move {
+                id,
+                offset,
+                dragging: true,
+                ..
+            },
+            Some(now),
+        ) => {
             if let Some(i) = doc.index(*id) {
-                doc.scenario.set_local(i, [now.x as f64, -now.z as f64]);
+                let at = now + *offset;
+                doc.scenario.set_local(i, [at.x as f64, -at.z as f64]);
                 doc.dirty = true;
             }
         }
@@ -429,9 +550,26 @@ fn keys(
     mut doc: ResMut<Doc>,
     mut selected: ResMut<Selected>,
     mut state: ResMut<UiState>,
+    mut settings: ResMut<Settings>,
     shown: Res<Shown>,
     mut cam: Single<&mut OrbitCam>,
 ) {
+    let modifier = keys.any_pressed([
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+        KeyCode::SuperLeft,
+        KeyCode::SuperRight,
+        KeyCode::AltLeft,
+        KeyCode::AltRight,
+    ]);
+    if !modifier {
+        // The View menu tells these keys.
+        for key in ui::VIEW_KEYS {
+            if keys.just_pressed(key) {
+                ui::toggle_view(&mut settings, key);
+            }
+        }
+    }
     let place = selected.0.and_then(|id| shown.0.get(&id));
     if keys.just_pressed(KeyCode::KeyF)
         && let Some(p) = place
@@ -501,8 +639,7 @@ fn sync_scene(
     mut gizmos: Gizmos,
 ) {
     let eye = eye.translation();
-    // The real size near the camera. Further away, the same size on the screen.
-    let size = |at: Vec3| (eye.distance(at) / 25.0).max(1.0);
+    let size = |at: Vec3| marker_scale(eye, at);
     let Ok(sky) = sim.sky.lock() else { return };
     shown.0.clear();
     for (i, v) in doc.scenario.vehicles.iter().enumerate() {
@@ -777,16 +914,76 @@ mod tests {
     #[test]
     fn dragging_a_vehicle_moves_its_start() {
         let (mut doc, mut cam) = (doc(), cam());
-        apply_grab(
-            &Grab::Move(2),
-            Some(Vec3::new(8.0, 0.0, -3.0)),
-            Vec2::ZERO,
-            &mut cam,
-            &mut doc,
-        );
+        let still = Grab::Move {
+            id: 2,
+            offset: Vec3::new(1.0, 0.0, 0.0),
+            from: Vec2::ZERO,
+            dragging: false,
+        };
+        let before = start_of(&doc.scenario, 1).0;
+        apply_grab(&still, Some(Vec3::new(8.0, 0.0, -3.0)), Vec2::ZERO, &mut cam, &mut doc);
+        assert_eq!(start_of(&doc.scenario, 1).0, before, "no drag yet: no move");
+        let drag = Grab::Move {
+            id: 2,
+            offset: Vec3::new(1.0, 0.0, 0.0),
+            from: Vec2::ZERO,
+            dragging: true,
+        };
+        apply_grab(&drag, Some(Vec3::new(8.0, 0.0, -3.0)), Vec2::ZERO, &mut cam, &mut doc);
+        // The point that was grabbed stays below the pointer: the vehicle does not jump to it.
         let (start, _) = start_of(&doc.scenario, 1);
-        assert!(start.distance(Vec3::new(8.0, 0.0, -3.0)) < 1e-3, "{start}");
+        assert!(start.distance(Vec3::new(9.0, 0.0, -3.0)) < 1e-3, "{start}");
         assert!(doc.dirty);
+    }
+
+    fn shown_row() -> Shown {
+        let mut shown = Shown::default();
+        for (id, x) in [(1u8, 0.0), (2, 5.0)] {
+            let at = Vec3::new(x, 0.0, 0.0);
+            shown.0.insert(
+                id,
+                Place {
+                    position: at,
+                    rotation: Quat::IDENTITY,
+                    start: at,
+                },
+            );
+        }
+        shown
+    }
+
+    #[test]
+    fn a_click_selects_and_only_a_selected_vehicle_moves() {
+        let shown = shown_row();
+        let eye = Vec3::new(0.0, 10.0, 10.0); // marker scale 1 near the row
+        let far = |_: Vec3| None;
+        // Inside the start circle (radius 0.6), not precisely on the model.
+        let hit = hit_test(Vec2::ZERO, Some(Vec3::new(5.4, 0.0, 0.2)), eye, &shown, None, far);
+        assert_eq!(hit, Some(Hit::Vehicle(2)));
+        let mut selected = Selected(None);
+        let grab = left_press(hit, &mut selected, Vec3::new(5.4, 0.0, 0.2), Vec2::ZERO, &shown);
+        assert_eq!(selected.0, Some(2));
+        assert!(matches!(grab, Grab::None), "the first click only selects");
+        let grab = left_press(hit, &mut selected, Vec3::new(5.4, 0.0, 0.2), Vec2::ZERO, &shown);
+        assert!(matches!(
+            grab,
+            Grab::Move {
+                id: 2,
+                dragging: false,
+                ..
+            }
+        ));
+        // The ring of the selected vehicle turns it; a point between the vehicles hits nothing.
+        let ring = hit_test(Vec2::ZERO, Some(Vec3::new(5.0, 0.0, 0.85)), eye, &shown, Some(2), far);
+        assert_eq!(ring, Some(Hit::Ring(2)));
+        assert_eq!(
+            hit_test(Vec2::ZERO, Some(Vec3::new(2.5, 0.0, 0.0)), eye, &shown, Some(2), far),
+            None
+        );
+        // Far away, the circle is small on the screen: the nearest vehicle within 24 pixels.
+        let screen = |at: Vec3| Some(Vec2::new(at.x * 2.0, 0.0));
+        let near = hit_test(Vec2::new(30.0, 0.0), None, eye, &shown, None, screen);
+        assert_eq!(near, Some(Hit::Vehicle(2)));
     }
 
     #[test]
