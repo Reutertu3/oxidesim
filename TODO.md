@@ -7,7 +7,8 @@ The text follows ASD-STE100 (Simplified Technical English).
 
 ## Status
 
-Phase 1 is complete (version 0.1.0): ArduCopter SITL and Lite vehicles from a scenario file. ArduCopter SITL
+Phase 1 is complete (version 0.1.0): ArduCopter SITL and Lite vehicles from a scenario file. Version 0.2.0 adds
+the NTRIP caster, RTK on Lite vehicles, parameter loading into running vehicles and the logo. ArduCopter SITL
 (Copter-4.7.3) arms and takes off with the X500 frame model. The tests were done on Linux only.
 
 ## 1. Open points of phase 1
@@ -20,8 +21,12 @@ Phase 1 is complete (version 0.1.0): ArduCopter SITL and Lite vehicles from a sc
    `assets/ardupilot/x500.json` and `x500.parm`.
 4. The SITL vehicles send only on `serial0`. Examine whether a second ground station or MAVProxy needs a second
    output (`--serial1`).
-5. The Lite vehicle still writes received RTCM frames to the terminal (`rtcm_received`). Remove this or put it
-   behind a flag.
+5. Make sure that the NTRIP caster operates with the NTRIP client of OxideGroundControl and of QGroundControl.
+   The tests used a Python client and pyrtcm.
+6. ArduPilot SITL ignores RTCM. Examine an RTK state for SITL vehicles (for example `SIM_GPS1_TYPE` 6, SBP,
+   which always reports RTK fixed), or an RTK model in the physics engine of phase 3.
+7. Real PX4 needs the parameter type in PARAM_SET (integers as bytes). "Load into vehicle" sends floats. Read the
+   parameter list before the load when PX4 SITL is available.
 
 ## 2. PX4 SITL
 
@@ -49,8 +54,10 @@ start positions with the mouse, map tiles, missions and home, the question about
 1. Make sure that the window operates on a Windows computer (the release exe) with Lite vehicles. CI builds and
    tests it, but nobody ran it.
 2. Terrain: the ground is flat at the altitude of home.
-3. Ask about unsaved changes also before Open.
-4. Make an OxideSim icon. The release uses a placeholder.
+3. On Wayland, the window shows the icon only when a desktop file `oxidesim.desktop` is installed (the AppImage
+   has one). Examine whether winit gets the `xdg-toplevel-icon` protocol.
+4. Make sure that the Windows exe shows the icon (`build.rs`, `winresource`). Nobody built it on Windows.
+5. The file dialogs (rfd) stop the window until they close.
 
 ## 5. Firmware and package
 

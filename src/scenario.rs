@@ -10,6 +10,9 @@ pub const METERS_PER_DEG: f64 = 111_320.0;
 #[serde(deny_unknown_fields)]
 pub struct Scenario {
     pub world: World,
+    /// An NTRIP caster with an RTK base station at home. Without this table, there is no caster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ntrip: Option<Ntrip>,
     #[serde(rename = "vehicle", default)]
     pub vehicles: Vec<Vehicle>,
 }
@@ -31,6 +34,31 @@ pub struct World {
     pub speedup: f32,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ntrip {
+    /// The TCP port of the caster.
+    #[serde(default = "ntrip_port")]
+    pub port: u16,
+    #[serde(default = "mountpoint")]
+    pub mountpoint: String,
+}
+
+impl Default for Ntrip {
+    fn default() -> Self {
+        Self {
+            port: ntrip_port(),
+            mountpoint: mountpoint(),
+        }
+    }
+}
+
+fn ntrip_port() -> u16 {
+    2101
+}
+fn mountpoint() -> String {
+    "OXIDESIM".into()
+}
 fn spacing() -> f64 {
     5.0
 }
@@ -91,6 +119,12 @@ impl Scenario {
         }
         if ids.windows(2).any(|w| w[0] == w[1]) {
             return Err("two vehicles have the same system_id".into());
+        }
+        let name_ok = |m: &str| !m.is_empty() && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if let Some(n) = &s.ntrip
+            && !name_ok(&n.mountpoint)
+        {
+            return Err("ntrip mountpoint: use letters, digits, _ and - only".into());
         }
         Ok(s)
     }
@@ -210,6 +244,20 @@ mod tests {
         s.vehicles.remove(1);
         assert_eq!(s.placement(1), third);
         assert_eq!(s.free_system_id(), Some(2));
+    }
+
+    #[test]
+    fn ntrip_table_is_optional_and_saved() {
+        let s = Scenario::parse(include_str!("../scenarios/dortmund-x500.toml")).expect("parses");
+        assert_eq!(s.ntrip, None);
+        let with = Scenario::parse("[world]\nhome=[0.0,0.0]\n[ntrip]\nport=2102\n").expect("parses");
+        assert_eq!(
+            with.ntrip.as_ref().map(|n| (n.port, n.mountpoint.as_str())),
+            Some((2102, "OXIDESIM"))
+        );
+        let saved = Scenario::parse(&with.to_toml().expect("saves")).expect("parses again");
+        assert_eq!(saved.ntrip, with.ntrip);
+        assert!(Scenario::parse("[world]\nhome=[0.0,0.0]\n[ntrip]\nmountpoint=\"A B\"\n").is_err());
     }
 
     #[test]

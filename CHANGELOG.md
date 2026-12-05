@@ -4,6 +4,36 @@ All important changes to OxideSim are in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The version numbers follow
 [Semantic Versioning](https://semver.org/). The text follows ASD-STE100 (Simplified Technical English).
 
+## [0.2.0] - 2026-12-05
+
+### Added
+
+- **NTRIP:** An NTRIP caster (version 1 and 2) with a simulated RTK base station at home. It sends RTCM 3.3
+  (1005, MSM4 of four GNSS, 1230). Lite vehicles go to RTK float and RTK fixed with the corrections.
+- **Parameters:** "Load into vehicle" sends a parameter file to a running vehicle and reports the parameters
+  without an answer. Parameter files can be QGroundControl exports. Lite vehicles also use the parameter files.
+- **Lite:** Limited acceleration, tilt from the acceleration, speeds from the parameters, modes with their
+  actions (RTL, Land, Auto/Mission, Takeoff, Hold), battery drain with a low battery warning and failsafe,
+  automatic disarm on the ground, and correct time stamps and velocities.
+- **Window:** The OxideSim logo as window, AppImage and exe icon. Ctrl+O, Ctrl+S, Ctrl+Shift+S. The window title
+  shows the file and unsaved changes. OxideSim asks about unsaved changes before Open.
+
+### Fixed
+
+- Lite: a log request for log 0 caused a panic in debug builds.
+- Lite: an empty mission upload (count 0) got no acknowledgement.
+- Lite: a parameter read by name got no answer.
+- Lite: mission commands that do not go to a place (for example DO_SET_SERVO) became waypoints at altitude 0.
+- Lite: a mode change (for example to RTL or Land) did not change the flight.
+- Lite: GPS_RAW_INT had no position; all telemetry had no time stamps.
+- SITL: a QGroundControl parameter export was given to ArduPilot without conversion.
+- SITL and Lite: `SYSID_THISMAV` in the parameter file of a real vehicle gave all vehicles the same ID.
+
+### Changed
+
+- Lite: position and attitude at 10 Hz, GPS, battery, RC and traffic at 2 Hz (before: all at 20 Hz).
+- Lite: received RTCM frames are not written to the terminal.
+
 ## [0.1.0] - 2026-12-03
 
 ### Added
@@ -20,4 +50,5 @@ All important changes to OxideSim are in this file. The format follows
 - **Headless:** `--headless` runs the vehicles without a window.
 - **Release:** A Linux AppImage and a portable Windows exe for each version tag.
 
+[0.2.0]: https://github.com/Reutertu3/oxidesim/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Reutertu3/oxidesim/releases/tag/v0.1.0

@@ -32,13 +32,14 @@ pub fn cache_dir() -> PathBuf {
 }
 
 /// Starts instance `instance` (its TCP ports are 5760 + 10 × instance). SITL reads files only below its
-/// working directory, so the frame and all parameter files are copied there. `view` gets the MAVLink of `serial1`.
+/// working directory, so the frame and the parameters are written there. `params` overwrite the frame defaults.
+/// `view` gets the MAVLink of `serial1`.
 pub fn spawn(
     instance: usize,
     sysid: u8,
     at: Placement,
     world: &World,
-    params: &[PathBuf],
+    params: &[(String, f32)],
     view: Option<SocketAddr>,
     binary: &Path,
 ) -> std::io::Result<Child> {
@@ -46,12 +47,9 @@ pub fn spawn(
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("x500.json"), X500_FRAME)?;
     std::fs::write(dir.join("x500.parm"), X500_PARAMS)?;
-    let mut defaults = vec!["x500.parm".to_string()];
-    for (i, file) in params.iter().enumerate() {
-        let name = format!("user{i}.parm");
-        std::fs::copy(file, dir.join(&name)).map_err(|e| std::io::Error::other(format!("{}: {e}", file.display())))?;
-        defaults.push(name);
-    }
+    // One file in the ArduPilot format, also when the user gave a QGroundControl export.
+    let user: String = params.iter().map(|(n, v)| format!("{n} {v}\n")).collect();
+    std::fs::write(dir.join("user.parm"), user)?;
     let log = std::fs::File::create(dir.join("sitl.log"))?;
     Command::new(binary)
         .current_dir(&dir)
@@ -60,7 +58,7 @@ pub fn spawn(
         .arg(format!("{},{},{},{}", at.lat, at.lon, at.alt_amsl, at.heading_deg))
         .args(["-I", &instance.to_string(), "--sysid", &sysid.to_string()])
         .args(["--speedup", &world.speedup.to_string()])
-        .args(["--defaults", &defaults.join(",")])
+        .args(["--defaults", "x500.parm,user.parm"])
         .arg("--serial0")
         .arg(format!("udpclient:{}", world.gcs))
         .args(

@@ -36,10 +36,10 @@ jobs:
           Icon=oxidesim
           Terminal=false
           Categories=Development;
+          StartupWMClass=oxidesim
           EOF
-          cat > AppDir/oxidesim.svg <<'EOF'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="#b7472a"/><path d="M14 14L50 50M50 14L14 50" stroke="#fff" stroke-width="5"/><g fill="none" stroke="#fff" stroke-width="3"><circle cx="14" cy="14" r="8"/><circle cx="50" cy="14" r="8"/><circle cx="14" cy="50" r="8"/><circle cx="50" cy="50" r="8"/></g></svg>
-          EOF
+          cp assets/icon.png AppDir/oxidesim.png
+          ln -s oxidesim.png AppDir/.DirIcon
           curl -fsSLo appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool AppDir "oxidesim-$GITHUB_REF_NAME-x86_64.AppImage"

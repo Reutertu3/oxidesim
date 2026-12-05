@@ -13,6 +13,7 @@ use mavlink::dialects::ardupilotmega::{
     self as apm, MavAutopilot, MavCmd, MavFrame, MavMessage, MavMissionType, MavModeFlag, MavSeverity, MavType,
 };
 
+use crate::params::Params;
 use crate::scenario::METERS_PER_DEG;
 
 const PATH_POINTS: usize = 20_000;
@@ -22,6 +23,11 @@ const REQUEST_PERIOD: Duration = Duration::from_secs(5);
 /// The window is a MAVLink component of its own, not a ground station: it sends no heartbeat.
 const VIEW_SYSID: u8 = 250;
 const VIEW_COMPID: u8 = 190;
+/// Parameters to a vehicle: at most this many at a time, a resend after this time without an answer, and this many
+/// sends of each parameter.
+const PARAM_BATCH: usize = 5;
+const PARAM_RETRY: Duration = Duration::from_millis(1500);
+const PARAM_TRIES: u8 = 3;
 
 /// Bevy axes: x is east, y is up, -z is north, in metres from `origin` (latitude, longitude).
 #[derive(Default)]
@@ -31,6 +37,15 @@ pub struct Sky {
     pub ground: f32,
     pub vehicles: BTreeMap<u8, Track>,
     pub messages: VecDeque<Message>,
+    /// Parameter files that go to running vehicles.
+    param_loads: BTreeMap<u8, ParamLoad>,
+}
+
+/// The parameters that the vehicle did not confirm yet: name, value, the time of the last send, the number of sends.
+struct ParamLoad {
+    pending: Vec<(String, f32, Option<Instant>, u8)>,
+    total: usize,
+    refused: Vec<String>,
 }
 
 #[derive(Default)]
@@ -62,6 +77,86 @@ impl Sky {
             severity,
             text: text.into(),
         });
+    }
+
+    /// Sends `params` to vehicle `sysid` (PARAM_SET), on the link of the window. A parameter is loaded when the
+    /// vehicle sends its value back.
+    pub fn load_params(&mut self, sysid: u8, params: Params) {
+        let total = params.len();
+        let pending = params.into_iter().map(|(n, v)| (n, v, None, 0)).collect();
+        self.param_loads.insert(
+            sysid,
+            ParamLoad {
+                pending,
+                total,
+                refused: Vec::new(),
+            },
+        );
+    }
+
+    /// The parameters that vehicle `sysid` confirmed, and their total, during a load.
+    pub fn params_loaded(&self, sysid: u8) -> Option<(usize, usize)> {
+        let load = self.param_loads.get(&sysid)?;
+        Some((load.total - load.pending.len() - load.refused.len(), load.total))
+    }
+
+    /// The next PARAM_SET messages: new ones, and resends of those without an answer. Logs the result of a complete
+    /// load.
+    fn param_sends(&mut self, now: Instant) -> Vec<(u8, MavMessage)> {
+        let mut out = Vec::new();
+        for (&sysid, load) in &mut self.param_loads {
+            let mut budget = PARAM_BATCH;
+            load.pending.retain_mut(|(name, value, sent, tries)| {
+                if budget == 0 || sent.is_some_and(|t| now - t < PARAM_RETRY) {
+                    return true;
+                }
+                if *tries == PARAM_TRIES {
+                    load.refused.push(std::mem::take(name));
+                    return false;
+                }
+                budget -= 1;
+                *tries += 1;
+                *sent = Some(now);
+                out.push((
+                    sysid,
+                    MavMessage::PARAM_SET(apm::PARAM_SET_DATA {
+                        param_value: *value,
+                        target_system: sysid,
+                        target_component: 1,
+                        param_id: name.as_str().into(),
+                        param_type: apm::MavParamType::MAV_PARAM_TYPE_REAL32,
+                    }),
+                ));
+                true
+            });
+        }
+        let done: Vec<u8> = self
+            .param_loads
+            .iter()
+            .filter(|(_, l)| l.pending.is_empty())
+            .map(|(id, _)| *id)
+            .collect();
+        for sysid in done {
+            let Some(load) = self.param_loads.remove(&sysid) else {
+                continue;
+            };
+            let loaded = load.total - load.refused.len();
+            self.log(
+                MavSeverity::MAV_SEVERITY_INFO,
+                format!("System {sysid}: {loaded} of {} parameters loaded", load.total),
+            );
+            if !load.refused.is_empty() {
+                let mut names = load.refused[..load.refused.len().min(8)].join(", ");
+                if load.refused.len() > 8 {
+                    names.push_str(&format!(" and {} more", load.refused.len() - 8));
+                }
+                self.log(
+                    MavSeverity::MAV_SEVERITY_WARNING,
+                    format!("System {sysid}: no answer for {names}"),
+                );
+            }
+        }
+        out
     }
 
     /// The point in the scene, `up` metres above the ground.
@@ -133,6 +228,12 @@ impl Sky {
                     ..Default::default()
                 })];
             }
+            MavMessage::PARAM_VALUE(v) => {
+                if let Some(load) = self.param_loads.get_mut(&sysid) {
+                    let name = v.param_id.to_str().unwrap_or_default();
+                    load.pending.retain(|p| p.0 != name);
+                }
+            }
             MavMessage::STATUSTEXT(t) => {
                 let text = String::from_utf8_lossy(&t.text.to_vec())
                     .trim_end_matches('\0')
@@ -195,7 +296,7 @@ fn item_request(sysid: u8, seq: u16) -> MavMessage {
 
 /// Puts the MAVLink that arrives on `socket` into `sky` until `stop` is set.
 pub fn receive(socket: &UdpSocket, sky: &Mutex<Sky>, stop: &AtomicBool) {
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(50)));
     let mut buf = [0u8; 2048];
     let mut senders: HashMap<u8, SocketAddr> = HashMap::new();
     let mut sequence = 0u8;
@@ -212,7 +313,18 @@ pub fn receive(socket: &UdpSocket, sky: &Mutex<Sky>, stop: &AtomicBool) {
         }
     };
     let mut last_requests = Instant::now();
+    let mut last_params = Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        // At most 250 parameters per second to each vehicle.
+        if last_params.elapsed() >= Duration::from_millis(20) {
+            last_params = Instant::now();
+            let sends = sky.lock().map(|mut s| s.param_sends(last_params)).unwrap_or_default();
+            for (sysid, msg) in sends {
+                if let Some(&to) = senders.get(&sysid) {
+                    send(to, &msg);
+                }
+            }
+        }
         if last_requests.elapsed() >= REQUEST_PERIOD {
             last_requests = Instant::now();
             let requests = sky.lock().map(|s| s.requests()).unwrap_or_default();
@@ -386,6 +498,34 @@ mod tests {
             [Vec3::new(0.0, 20.0, 0.0), Vec3::new(0.0, 30.0, 0.0)]
         );
         assert_eq!(sky.requests().len(), 2, "mission and home of vehicle 1");
+    }
+
+    #[test]
+    fn loads_parameters_with_resends_and_reports_the_result() {
+        let mut sky = sky();
+        sky.load_params(3, vec![("RTL_ALT".into(), 2500.0), ("NO_SUCH".into(), 1.0)]);
+        let t0 = Instant::now();
+        let first = sky.param_sends(t0);
+        assert_eq!(first.len(), 2);
+        assert!(matches!(&first[0], (3, MavMessage::PARAM_SET(p)) if p.param_value == 2500.0));
+        assert!(sky.param_sends(t0).is_empty(), "no resend before the retry time");
+        let value = MavMessage::PARAM_VALUE(apm::PARAM_VALUE_DATA {
+            param_id: "RTL_ALT".into(),
+            param_value: 2500.0,
+            ..Default::default()
+        });
+        sky.update(3, &value);
+        assert_eq!(sky.params_loaded(3), Some((1, 2)));
+        for k in 1..=3 {
+            let resent = sky.param_sends(t0 + PARAM_RETRY * k);
+            assert_eq!(resent.len(), usize::from(k < 3), "send {k}");
+        }
+        assert_eq!(sky.params_loaded(3), None, "done");
+        let log: Vec<&str> = sky.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(
+            log,
+            ["System 3: 1 of 2 parameters loaded", "System 3: no answer for NO_SUCH"]
+        );
     }
 
     #[test]

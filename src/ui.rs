@@ -10,7 +10,8 @@ use mavlink::dialects::ardupilotmega::MavSeverity;
 use serde::{Deserialize, Serialize};
 
 use crate::map::MapSource;
-use crate::scenario::{Backend, Firmware, Scenario, Vehicle};
+use crate::params;
+use crate::scenario::{Backend, Firmware, Ntrip, Scenario, Vehicle};
 use crate::theme::{self, EDGE, SPACE_2, SPACE_4};
 use crate::view::{Doc, OrbitCam, Selected, Shown, Sim, focus_on, row_centre};
 
@@ -79,11 +80,17 @@ impl Settings {
     }
 }
 
+/// An action that waits for an answer about the unsaved changes.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Confirm {
+    Close,
+    Open,
+}
+
 #[derive(Resource, Default)]
 pub struct UiState {
     pub settings: bool,
-    /// The window close waits for an answer about the unsaved changes.
-    pub closing: bool,
+    pub confirm: Option<Confirm>,
     pub follow: bool,
     fonts: bool,
     installed: bool,
@@ -166,13 +173,21 @@ pub fn panels(
     if state.settings {
         settings_panel(ctx, &mut settings, &mut state, &sim);
     }
-    if state.closing && close_dialog(ctx, &mut doc, &sim, &mut state) {
-        exit.write(AppExit::Success);
+    if let Some(action) = state.confirm
+        && unsaved_dialog(ctx, &mut doc, &sim, &mut state)
+    {
+        state.confirm = None;
+        match action {
+            Confirm::Close => {
+                exit.write(AppExit::Success);
+            }
+            Confirm::Open => open(&mut doc, &mut sim, &mut selected),
+        }
     }
     Ok(())
 }
 
-fn file_name(doc: &Doc) -> String {
+pub fn file_name(doc: &Doc) -> String {
     doc.path
         .as_deref()
         .and_then(Path::file_name)
@@ -198,13 +213,26 @@ fn top_bar(
                 name.push_str(" (changed)");
             }
             ui.label(theme::caption(name));
-            if ui.button("Open").clicked() {
-                open(doc, sim, selected);
+            let shortcut = |key| egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key);
+            let (open_key, save_key) = (shortcut(egui::Key::O), shortcut(egui::Key::S));
+            let save_as_key =
+                egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
+            let hint = |key: &egui::KeyboardShortcut| ctx.format_shortcut(key);
+            // Ctrl+Shift+S before Ctrl+S: the shorter shortcut also matches the longer one.
+            let save_as_pressed = ctx.input_mut(|i| i.consume_shortcut(&save_as_key));
+            let save_pressed = ctx.input_mut(|i| i.consume_shortcut(&save_key));
+            let open_pressed = ctx.input_mut(|i| i.consume_shortcut(&open_key));
+            if ui.button("Open").on_hover_text(hint(&open_key)).clicked() || open_pressed {
+                if doc.dirty {
+                    state.confirm = Some(Confirm::Open);
+                } else {
+                    open(doc, sim, selected);
+                }
             }
-            if ui.button("Save").clicked() {
+            if ui.button("Save").on_hover_text(hint(&save_key)).clicked() || save_pressed {
                 save(doc, sim, doc.path.clone());
             }
-            if ui.button("Save as").clicked() {
+            if ui.button("Save as").on_hover_text(hint(&save_as_key)).clicked() || save_as_pressed {
                 save(doc, sim, None);
             }
             ui.separator();
@@ -458,7 +486,8 @@ fn inspector(ui: &mut egui::Ui, doc: &mut Doc, sim: &Sim, selected: &mut Selecte
     }
 
     ui.add_space(SPACE_4);
-    ui.label(RichText::new("Parameter files").strong());
+    ui.label(RichText::new("Parameter files").strong())
+        .on_hover_text("Loaded at each start, after the frame defaults. A change restarts the vehicle.");
     let base = doc.base();
     let params = &mut doc.scenario.vehicles[i].params;
     let mut remove = None;
@@ -475,10 +504,14 @@ fn inspector(ui: &mut egui::Ui, doc: &mut Doc, sim: &Sim, selected: &mut Selecte
     }
     if ui.button("Add file").clicked()
         && let Some(file) = rfd::FileDialog::new()
-            .add_filter("Parameters", &["parm", "param"])
+            .add_filter("Parameters", &["parm", "param", "params"])
             .pick_file()
     {
         params.push(file.strip_prefix(&base).map(Path::to_path_buf).unwrap_or(file));
+    }
+
+    if sim.running && sim.fleet.is_running(id) {
+        load_params_now(ui, sim, id);
     }
 
     let track = sim.sky.lock().ok().and_then(|sky| {
@@ -498,6 +531,40 @@ fn inspector(ui: &mut egui::Ui, doc: &mut Doc, sim: &Sim, selected: &mut Selecte
     if doc.scenario.vehicles.get(i) != Some(&before) {
         doc.dirty = true;
     }
+}
+
+/// Sends a parameter file to the running vehicle. The scenario does not change.
+fn load_params_now(ui: &mut egui::Ui, sim: &Sim, id: u8) {
+    let progress = sim.sky.lock().ok().and_then(|s| s.params_loaded(id));
+    ui.horizontal(|ui| {
+        let button = ui
+            .add_enabled(progress.is_none(), egui::Button::new("Load into vehicle"))
+            .on_hover_text("Send a parameter file to the running vehicle now. The scenario does not change.");
+        if let Some((loaded, total)) = progress {
+            ui.label(theme::caption(format!("{loaded} of {total} loaded")));
+        }
+        if !button.clicked() {
+            return;
+        }
+        let Some(file) = rfd::FileDialog::new()
+            .add_filter("Parameters", &["parm", "param", "params"])
+            .pick_file()
+        else {
+            return;
+        };
+        match params::load(&[&file]) {
+            Ok(p) => {
+                sim.log(
+                    MavSeverity::MAV_SEVERITY_INFO,
+                    format!("System {id}: sending {} parameters from {}", p.len(), file.display()),
+                );
+                if let Ok(mut sky) = sim.sky.lock() {
+                    sky.load_params(id, p);
+                }
+            }
+            Err(e) => sim.log(MavSeverity::MAV_SEVERITY_ERROR, e),
+        }
+    });
 }
 
 fn world(ui: &mut egui::Ui, doc: &mut Doc) {
@@ -551,6 +618,43 @@ fn world(ui: &mut egui::Ui, doc: &mut Doc) {
             ui.end_row();
         });
     if doc.scenario.world != before {
+        doc.dirty = true;
+    }
+
+    ui.add_space(SPACE_4);
+    let before = doc.scenario.ntrip.clone();
+    let mut on = before.is_some();
+    ui.checkbox(&mut on, RichText::new("NTRIP caster").strong())
+        .on_hover_text("A simulated RTK base station at home. It sends RTCM 3 corrections to NTRIP clients.");
+    match (on, &doc.scenario.ntrip) {
+        (true, None) => doc.scenario.ntrip = Some(Ntrip::default()),
+        (false, Some(_)) => doc.scenario.ntrip = None,
+        _ => {}
+    }
+    if let Some(n) = &mut doc.scenario.ntrip {
+        egui::Grid::new("ntrip")
+            .num_columns(2)
+            .spacing([SPACE_4, SPACE_2])
+            .show(ui, |ui| {
+                ui.label("Port");
+                ui.add(egui::DragValue::new(&mut n.port).range(1..=65535));
+                ui.end_row();
+                ui.label("Mountpoint");
+                ui.text_edit_singleline(&mut n.mountpoint);
+                ui.end_row();
+            });
+        ui.label(theme::caption(format!(
+            "Ground station NTRIP client: {}:{}, mountpoint {}, any user and password.",
+            doc.scenario
+                .world
+                .gcs
+                .rsplit_once(':')
+                .map_or("127.0.0.1", |(host, _)| host),
+            n.port,
+            n.mountpoint
+        )));
+    }
+    if doc.scenario.ntrip != before {
         doc.dirty = true;
     }
 }
@@ -635,9 +739,17 @@ fn dim(ctx: &egui::Context, dismiss: impl FnOnce()) {
         });
 }
 
-/// Asks what to do with the unsaved changes. Returns true when the window can close.
-fn close_dialog(ctx: &egui::Context, doc: &mut Doc, sim: &Sim, state: &mut UiState) -> bool {
+/// Asks what to do with the unsaved changes. Returns true when the waiting action can continue.
+fn unsaved_dialog(ctx: &egui::Context, doc: &mut Doc, sim: &Sim, state: &mut UiState) -> bool {
     let mut close = false;
+    let before = match state.confirm {
+        Some(Confirm::Open) => "another scenario opens",
+        _ => "OxideSim closes",
+    };
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.confirm = None;
+        return false;
+    }
     dim(ctx, || {});
     egui::Area::new(egui::Id::new("closing"))
         .order(egui::Order::Foreground)
@@ -645,10 +757,7 @@ fn close_dialog(ctx: &egui::Context, doc: &mut Doc, sim: &Sim, state: &mut UiSta
         .show(ctx, |ui| {
             theme::panel().show(ui, |ui| {
                 theme::title(ui, "Unsaved changes");
-                ui.label(format!(
-                    "Save the changes to {} before OxideSim closes?",
-                    file_name(doc)
-                ));
+                ui.label(format!("Save the changes to {} before {before}?", file_name(doc)));
                 ui.add_space(SPACE_2);
                 ui.horizontal(|ui| {
                     if ui.add(theme::primary("Save")).clicked() {
@@ -659,7 +768,7 @@ fn close_dialog(ctx: &egui::Context, doc: &mut Doc, sim: &Sim, state: &mut UiSta
                         close = true;
                     }
                     if ui.button("Cancel").clicked() {
-                        state.closing = false;
+                        state.confirm = None;
                     }
                 });
             });

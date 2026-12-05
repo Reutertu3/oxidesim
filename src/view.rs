@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bevy::ecs::system::NonSendMarker;
 use bevy::input::mouse::{AccumulatedMouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::picking::mesh_picking::ray_cast::{MeshRayCast, MeshRayCastSettings};
 use bevy::prelude::*;
@@ -148,10 +149,9 @@ pub fn rgb(hex: u32) -> Color {
 
 /// Opens the window in Edit mode. Returns when the window closes or `stop` is set.
 pub fn run(scenario: Scenario, path: Option<PathBuf>, stop: Arc<AtomicBool>) {
-    let sky = Arc::new(Mutex::new(Sky {
-        origin: scenario.world.home,
-        ..default()
-    }));
+    let mut sky = Sky::default();
+    sky.origin = scenario.world.home;
+    let sky = Arc::new(Mutex::new(sky));
     let socket = UdpSocket::bind("127.0.0.1:0").and_then(|s| Ok((s.local_addr()?, s)));
     let view = match socket {
         Ok((address, socket)) => {
@@ -174,6 +174,8 @@ pub fn run(scenario: Scenario, path: Option<PathBuf>, stop: Arc<AtomicBool>) {
     fleet.arducopter = settings.arducopter.clone();
     let window = Window {
         title: "OxideSim".into(),
+        // The app ID on Wayland and the class on X11: the desktop file with the icon has the same name.
+        name: Some("oxidesim".into()),
         resize_constraints: WindowResizeConstraints {
             min_width: 1024.0,
             min_height: 640.0,
@@ -231,6 +233,8 @@ pub fn run(scenario: Scenario, path: Option<PathBuf>, stop: Arc<AtomicBool>) {
                 apply_settings.run_if(resource_changed::<Settings>),
                 quit,
                 close_requested,
+                window_title,
+                window_icon,
                 update_map,
             ),
         )
@@ -698,11 +702,47 @@ fn close_requested(
 ) {
     if requests.read().next().is_some() {
         if doc.dirty {
-            state.closing = true;
+            state.confirm = Some(ui::Confirm::Close);
         } else {
             exit.write(AppExit::Success);
         }
     }
+}
+
+/// The file name and a mark for unsaved changes, as in other editors.
+fn window_title(doc: Res<Doc>, mut window: Single<&mut Window, With<PrimaryWindow>>) {
+    let title = format!(
+        "{}{} - OxideSim",
+        if doc.dirty { "● " } else { "" },
+        ui::file_name(&doc)
+    );
+    if window.title != title {
+        window.title = title;
+    }
+}
+
+/// Sets the icon of the window on X11 and Windows, once the window exists. Wayland takes the icon of the desktop
+/// file (`oxidesim.desktop`, in the AppImage).
+fn window_icon(_main_thread: NonSendMarker, mut done: Local<bool>) {
+    if *done {
+        return;
+    }
+    let Ok(image) = image::load_from_memory(include_bytes!("../assets/icon.png")) else {
+        *done = true;
+        return;
+    };
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let Ok(icon) = winit::window::Icon::from_rgba(rgba.into_raw(), width, height) else {
+        *done = true;
+        return;
+    };
+    bevy::winit::WINIT_WINDOWS.with_borrow(|windows| {
+        for window in windows.windows.values() {
+            window.set_window_icon(Some(icon.clone()));
+            *done = true;
+        }
+    });
 }
 
 fn stop_on_exit(mut exit: MessageReader<AppExit>, mut sim: ResMut<Sim>) {

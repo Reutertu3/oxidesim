@@ -4,6 +4,8 @@ mod ardupilot;
 mod fleet;
 mod lite;
 mod map;
+mod ntrip;
+mod params;
 mod scenario;
 mod telemetry;
 mod theme;

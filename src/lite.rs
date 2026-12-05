@@ -1,6 +1,8 @@
 //! The Lite backend: a protocol-level multicopter without a flight model, for testing a ground station without
 //! firmware. It answers like PX4 or ArduCopter on a Holybro X500: the parameters are the defaults of that frame,
-//! the modes and commands are those of the firmware. The parameters only label it; they do not change its flight.
+//! the modes and commands are those of the firmware. It flies with limited acceleration, at the speeds of its
+//! parameters (WPNAV_*, LAND_SPEED, RTL_ALT; MPC_*, RTL_RETURN_ALT), and its battery drains. With RTCM corrections
+//! (GPS_RTCM_DATA), its GPS goes to RTK float and then to RTK fixed.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,10 +11,14 @@ use std::time::{Duration, Instant};
 use mavlink::dialects::ardupilotmega::{self as apm, MavCmd, MavMessage, MavParamType};
 use mavlink::{MavConnection, Message};
 
-use crate::scenario::Placement;
+use crate::ntrip;
+use crate::scenario::{METERS_PER_DEG, Placement};
 
-const SPEED: f64 = 8.0;
-const METERS_PER_DEG: f64 = 111_320.0;
+const GRAVITY: f64 = 9.81;
+/// Without corrections for this time, the GPS goes back to a 3D fix.
+const RTCM_TIMEOUT: Duration = Duration::from_secs(5);
+/// A vehicle that is armed on the ground disarms after this time, as ArduPilot does with DISARM_DELAY.
+const DISARM_DELAY: Duration = Duration::from_secs(10);
 
 type Params = (&'static [(&'static str, i32)], &'static [(&'static str, f32)]);
 
@@ -192,11 +198,19 @@ struct Sim {
     armed: bool,
     custom_mode: u32,
     pos: (f64, f64),
+    /// Metres per second east and north, and up.
+    vel: (f64, f64),
+    climb: f32,
+    /// Roll and pitch in radians, and their rates.
+    tilt: (f32, f32),
+    tilt_rate: (f32, f32),
     /// Where the vehicle stands at the start: its home and its return point.
     home: (f64, f64),
     home_amsl: f32,
     alt: f32,
     target: Option<(f64, f64, f32)>,
+    /// The targets after `target`, outside of a mission: for example the climb, the return and the landing of RTL.
+    route: VecDeque<(f64, f64, f32)>,
     heading: f32,
     params: Vec<(String, f32, MavParamType)>,
     mission: Vec<apm::MISSION_ITEM_INT_DATA>,
@@ -209,13 +223,20 @@ struct Sim {
     cal_script: VecDeque<MavMessage>,
     /// GPS_RTCM_DATA fragments being joined: (sequence, bytes).
     rtcm: (u8, Vec<u8>),
+    /// The first and the last valid RTCM frame of the current corrections.
+    corrections: Option<(Instant, Instant)>,
+    /// Battery: the charge used, the current in amperes, and whether the low battery warning was given.
+    used_mah: f64,
+    current: f64,
+    battery_low: bool,
+    /// Since when the vehicle is armed on the ground without a target.
+    idle_since: Option<Instant>,
     /// A camera driver in the autopilot, as ArduPilot has one.
     photos: i32,
     recording_since: Option<Instant>,
     gimbal: (f32, f32),
-    /// Commanded ground speed (DO_CHANGE_SPEED), and a factor for a speed error such as wind.
+    /// Commanded ground speed (DO_CHANGE_SPEED).
     speed: f64,
-    speed_factor: f64,
     /// End of the hold time at the current waypoint.
     hold_until: Option<Instant>,
 }
@@ -234,21 +255,25 @@ impl Sim {
                 params.push((format!("RC{ch}_{suffix}"), value, real));
             }
         }
-        Self {
+        let mut sim = Self {
             photos: 0,
             recording_since: None,
             gimbal: (0.0, 0.0),
-            speed: SPEED,
-            speed_factor: 1.0,
+            speed: 0.0,
             hold_until: None,
             ardupilot,
             armed: false,
             custom_mode: if ardupilot { 5 } else { 3 << 16 },
             pos: (0.0, 0.0),
+            vel: (0.0, 0.0),
+            climb: 0.0,
+            tilt: (0.0, 0.0),
+            tilt_rate: (0.0, 0.0),
             home: (0.0, 0.0),
             home_amsl: 0.0,
             alt: 0.0,
             target: None,
+            route: VecDeque::new(),
             heading: 0.0,
             params,
             mission: Vec::new(),
@@ -258,7 +283,154 @@ impl Sim {
             mission_index: None,
             cal_script: VecDeque::new(),
             rtcm: (0, Vec::new()),
+            corrections: None,
+            used_mah: 0.0,
+            current: 0.0,
+            battery_low: false,
+            idle_since: None,
+        };
+        sim.speed = sim.limits().speed;
+        sim
+    }
+
+    fn param(&self, name: &str) -> Option<f32> {
+        self.params.iter().find(|p| p.0 == name).map(|p| p.1)
+    }
+
+    /// Sets a parameter from a file. A name that the vehicle does not have is added as a float.
+    fn set_param(&mut self, name: &str, value: f32) {
+        match self.params.iter_mut().find(|p| p.0 == name) {
+            Some(p) => p.1 = value,
+            None => self
+                .params
+                .push((name.into(), value, MavParamType::MAV_PARAM_TYPE_REAL32)),
         }
+    }
+
+    /// The flight limits from the parameters, in metres and seconds.
+    fn limits(&self) -> Limits {
+        let p = |name: &str, scale: f32, default: f32| self.param(name).map_or(default, |v| v * scale) as f64;
+        if self.ardupilot {
+            Limits {
+                speed: p("WPNAV_SPEED", 0.01, 8.0),
+                up: p("WPNAV_SPEED_UP", 0.01, 3.0),
+                down: p("WPNAV_SPEED_DN", 0.01, 1.5),
+                land: p("LAND_SPEED", 0.01, 0.5),
+                accel: p("WPNAV_ACCEL", 0.01, 2.5),
+                rtl_alt: p("RTL_ALT", 0.01, 15.0),
+                takeoff_alt: 2.5,
+            }
+        } else {
+            Limits {
+                speed: p("MPC_XY_CRUISE", 1.0, 5.0),
+                up: p("MPC_Z_VEL_MAX_UP", 1.0, 3.0),
+                down: p("MPC_Z_VEL_MAX_DN", 1.0, 1.5),
+                land: p("MPC_LAND_SPEED", 1.0, 0.7),
+                accel: 3.0,
+                rtl_alt: p("RTL_RETURN_ALT", 1.0, 60.0),
+                takeoff_alt: p("MIS_TAKEOFF_ALT", 1.0, 2.5),
+            }
+        }
+    }
+
+    /// Flies to the first point of `route`, then to the others. It ends a mission.
+    fn go(&mut self, route: impl IntoIterator<Item = (f64, f64, f32)>) {
+        self.route = route.into_iter().collect();
+        self.target = self.route.pop_front();
+        self.mission_index = None;
+        self.hold_until = None;
+    }
+
+    /// Climbs to the return altitude, flies home and lands.
+    fn return_home(&mut self) {
+        let alt = self.alt.max(self.limits().rtl_alt as f32);
+        let (lat, lon) = self.home;
+        self.go([(self.pos.0, self.pos.1, alt), (lat, lon, alt), (lat, lon, 0.0)]);
+    }
+
+    fn land(&mut self) {
+        self.go([(self.pos.0, self.pos.1, 0.0)]);
+    }
+
+    fn start_mission(&mut self) {
+        // Auto on ArduCopter, Mission on PX4.
+        self.custom_mode = if self.ardupilot { COPTER_AUTO } else { px4_mode(4, 4) };
+        self.speed = self.limits().speed;
+        self.route.clear();
+        self.enter(usize::from(self.ardupilot));
+    }
+
+    /// Does what the firmware does when it enters the current mode. Returns false when the mode is not possible.
+    fn enter_mode(&mut self) -> bool {
+        let m = self.custom_mode;
+        let action = if self.ardupilot {
+            match m {
+                COPTER_RTL | 21 | 27 => Action::Return,
+                COPTER_LAND => Action::Land,
+                COPTER_AUTO => Action::Mission,
+                _ => Action::Hold,
+            }
+        } else {
+            match ((m >> 16) & 0xff, m >> 24) {
+                (4, 5) => Action::Return,
+                (4, 6) => Action::Land,
+                (4, 4) => Action::Mission,
+                (4, 2) => Action::Takeoff,
+                _ => Action::Hold,
+            }
+        };
+        match action {
+            Action::Mission if self.mission.len() <= usize::from(self.ardupilot) => return false,
+            Action::Mission if self.armed => self.start_mission(),
+            Action::Mission => {}
+            Action::Return if self.alt > 0.2 => self.return_home(),
+            Action::Land if self.alt > 0.2 => self.land(),
+            Action::Takeoff if self.armed => {
+                let alt = self.limits().takeoff_alt as f32;
+                self.go([(self.pos.0, self.pos.1, alt)]);
+            }
+            _ => self.go([]),
+        }
+        true
+    }
+
+    fn set_mode(&mut self, mode: u32) -> bool {
+        if mode == self.custom_mode {
+            return true;
+        }
+        let old = self.custom_mode;
+        self.custom_mode = mode;
+        let ok = self.enter_mode();
+        if !ok {
+            self.custom_mode = old;
+        }
+        ok
+    }
+
+    /// GPS fix, horizontal and vertical accuracy in millimetres. Corrections give DGPS, after 2 s RTK float, after
+    /// 10 s RTK fixed.
+    fn gps(&self, now: Instant) -> (apm::GpsFixType, u32, u32) {
+        use apm::GpsFixType::*;
+        match self.corrections {
+            Some((since, last)) if now - last < RTCM_TIMEOUT => match (now - since).as_secs() {
+                10.. => (GPS_FIX_TYPE_RTK_FIXED, 14, 20),
+                2.. => (GPS_FIX_TYPE_RTK_FLOAT, 250, 400),
+                _ => (GPS_FIX_TYPE_DGPS, 600, 900),
+            },
+            _ => (GPS_FIX_TYPE_3D_FIX, 900, 1400),
+        }
+    }
+
+    fn rtcm_received(&mut self, data: &[u8]) {
+        if ntrip::frame_types(data).is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let since = match self.corrections {
+            Some((since, last)) if now - last < RTCM_TIMEOUT => since,
+            _ => now,
+        };
+        self.corrections = Some((since, now));
     }
 
     fn accel_position(&self, pos: f32) -> MavMessage {
@@ -338,11 +510,11 @@ impl Sim {
     }
 
     fn text(&self, text: &str) -> MavMessage {
-        MavMessage::STATUSTEXT(apm::STATUSTEXT_DATA {
-            severity: apm::MavSeverity::MAV_SEVERITY_INFO,
-            text: text.into(),
-            ..Default::default()
-        })
+        status(apm::MavSeverity::MAV_SEVERITY_INFO, text)
+    }
+
+    fn warning(&self, text: &str) -> MavMessage {
+        status(apm::MavSeverity::MAV_SEVERITY_WARNING, text)
     }
 
     fn list(&mut self, kind: apm::MavMissionType) -> &mut Vec<apm::MISSION_ITEM_INT_DATA> {
@@ -353,18 +525,24 @@ impl Sim {
         }
     }
 
-    /// Goes to mission item `i`: speed changes take effect at once, the next navigation item becomes the target.
+    /// Goes to mission item `i`. Items that do not go to a place (command 100 and more) take effect at once; of them,
+    /// only a speed change has an effect here. The next navigation item becomes the target.
     fn enter(&mut self, mut i: usize) {
-        while let Some(item) = self
-            .mission
-            .get(i)
-            .filter(|it| it.command == MavCmd::MAV_CMD_DO_CHANGE_SPEED)
-        {
-            if item.param2 > 0.0 {
+        while let Some(item) = self.mission.get(i).filter(|it| it.command as u32 >= 100) {
+            if item.command == MavCmd::MAV_CMD_DO_CHANGE_SPEED && item.param2 > 0.0 {
                 self.speed = item.param2 as f64;
             }
             i += 1;
         }
+        if self
+            .mission
+            .get(i)
+            .is_some_and(|it| it.command == MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH)
+        {
+            self.return_home();
+            return;
+        }
+        self.route.clear();
         self.mission_index = (i < self.mission.len()).then_some(i);
         self.target = self.mission_target(i);
         self.hold_until = None;
@@ -377,10 +555,10 @@ impl Sim {
         } else {
             (item.x as f64 / 1e7, item.y as f64 / 1e7)
         };
-        let alt = match item.command {
-            MavCmd::MAV_CMD_NAV_LAND => 0.0,
-            MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH => return Some((self.home.0, self.home.1, 0.0)),
-            _ => item.z,
+        let alt = if item.command == MavCmd::MAV_CMD_NAV_LAND {
+            0.0
+        } else {
+            item.z
         };
         Some((lat, lon, alt))
     }
@@ -399,14 +577,15 @@ impl Sim {
                 let chunk = &d.data[..(d.len as usize).min(180)];
                 let (fragmented, fragment, sequence) = (d.flags & 1 == 1, (d.flags >> 1) & 3, d.flags >> 3);
                 if !fragmented {
-                    rtcm_received(chunk);
+                    self.rtcm_received(chunk);
                 } else {
                     if fragment == 0 || self.rtcm.0 != sequence {
                         self.rtcm = (sequence, Vec::new());
                     }
                     self.rtcm.1.extend_from_slice(chunk);
                     if chunk.len() < 180 || fragment == 3 {
-                        rtcm_received(&std::mem::take(&mut self.rtcm.1));
+                        let joined = std::mem::take(&mut self.rtcm.1);
+                        self.rtcm_received(&joined);
                     }
                 }
             }
@@ -422,7 +601,7 @@ impl Sim {
                 }
             }
             MavMessage::LOG_REQUEST_DATA(r) => {
-                let Some(&size) = LOG_SIZES.get(r.id as usize - 1) else {
+                let Some(&size) = r.id.checked_sub(1).and_then(|i| LOG_SIZES.get(i as usize)) else {
                     return out;
                 };
                 let end = (r.ofs as u64 + r.count as u64).min(size as u64) as u32;
@@ -441,15 +620,21 @@ impl Sim {
                 }
             }
             MavMessage::PARAM_REQUEST_LIST(_) => out.extend((0..self.params.len()).map(|i| self.param_value(i))),
-            MavMessage::PARAM_REQUEST_READ(r) if r.param_index >= 0 => {
-                if (r.param_index as usize) < self.params.len() {
-                    out.push(self.param_value(r.param_index as usize));
+            MavMessage::PARAM_REQUEST_READ(r) => {
+                // An index of -1 asks by name.
+                let name = r.param_id.to_str().unwrap_or_default();
+                let i = usize::try_from(r.param_index)
+                    .ok()
+                    .or_else(|| self.params.iter().position(|(n, _, _)| n == name));
+                if let Some(i) = i.filter(|i| *i < self.params.len()) {
+                    out.push(self.param_value(i));
                 }
             }
             MavMessage::PARAM_SET(s) => {
                 let name = s.param_id.to_str().unwrap_or_default();
                 if let Some(i) = self.params.iter().position(|(n, _, _)| n == name) {
-                    let bytewise = !self.ardupilot && self.params[i].2 == MavParamType::MAV_PARAM_TYPE_INT32;
+                    // PX4 sends an integer as its bytes in the float. The sender tells the type.
+                    let bytewise = !self.ardupilot && s.param_type == MavParamType::MAV_PARAM_TYPE_INT32;
                     self.params[i].1 = if bytewise {
                         s.param_value.to_bits() as i32 as f32
                     } else {
@@ -460,8 +645,13 @@ impl Sim {
             }
             MavMessage::MISSION_COUNT(c) => {
                 *self.list(c.mission_type) = Vec::with_capacity(c.count as usize);
-                self.mission_upload = Some((c.mission_type, c.count));
-                out.push(mission_request(0, c.mission_type));
+                if c.count == 0 {
+                    self.mission_upload = None;
+                    out.push(mission_ack(c.mission_type));
+                } else {
+                    self.mission_upload = Some((c.mission_type, c.count));
+                    out.push(mission_request(0, c.mission_type));
+                }
             }
             // A repeated item (a resend after a lost request) is not stored twice.
             MavMessage::MISSION_ITEM_INT(item)
@@ -501,44 +691,63 @@ impl Sim {
             }
             MavMessage::COMMAND_LONG(c) => {
                 let result = match c.command {
+                    // ArduCopter arms only in a mode that a pilot can fly.
+                    MavCmd::MAV_CMD_COMPONENT_ARM_DISARM
+                        if c.param1 > 0.5
+                            && self.ardupilot
+                            && matches!(self.custom_mode, COPTER_AUTO | COPTER_RTL | COPTER_LAND | 21 | 27) =>
+                    {
+                        out.push(self.warning("Arm: Mode not armable"));
+                        apm::MavResult::MAV_RESULT_FAILED
+                    }
                     MavCmd::MAV_CMD_COMPONENT_ARM_DISARM => {
                         self.armed = c.param1 > 0.5;
+                        self.idle_since = None;
                         out.push(self.text(if self.armed { "Armed" } else { "Disarmed" }));
                         apm::MavResult::MAV_RESULT_ACCEPTED
                     }
                     MavCmd::MAV_CMD_DO_SET_MODE => {
-                        self.custom_mode = if self.ardupilot {
+                        let mode = if self.ardupilot {
                             c.param2 as u32
                         } else {
-                            ((c.param2 as u32) << 16) | ((c.param3 as u32) << 24)
+                            px4_mode(c.param2 as u32, c.param3 as u32)
                         };
-                        apm::MavResult::MAV_RESULT_ACCEPTED
+                        if self.set_mode(mode) {
+                            apm::MavResult::MAV_RESULT_ACCEPTED
+                        } else {
+                            apm::MavResult::MAV_RESULT_FAILED
+                        }
+                    }
+                    // ArduCopter takes off only in Guided.
+                    MavCmd::MAV_CMD_NAV_TAKEOFF if self.ardupilot && self.custom_mode != COPTER_GUIDED => {
+                        apm::MavResult::MAV_RESULT_FAILED
                     }
                     MavCmd::MAV_CMD_NAV_TAKEOFF if self.armed => {
-                        let alt = if self.ardupilot {
-                            c.param7
-                        } else {
-                            c.param7 - self.home_amsl
+                        // PX4 gets an altitude above mean sea level, or NaN for MIS_TAKEOFF_ALT.
+                        let alt = match (self.ardupilot, c.param7.is_finite()) {
+                            (true, _) => c.param7,
+                            (false, true) => c.param7 - self.home_amsl,
+                            (false, false) => self.limits().takeoff_alt as f32,
                         };
-                        self.target = Some((self.pos.0, self.pos.1, alt));
+                        if !self.ardupilot {
+                            self.custom_mode = px4_mode(4, 2);
+                        }
+                        self.go([(self.pos.0, self.pos.1, alt)]);
                         out.push(self.text(&format!("Taking off to {alt:.0} m")));
                         apm::MavResult::MAV_RESULT_ACCEPTED
                     }
                     MavCmd::MAV_CMD_NAV_LAND => {
-                        self.target = Some((self.pos.0, self.pos.1, 0.0));
+                        self.custom_mode = if self.ardupilot { COPTER_LAND } else { px4_mode(4, 6) };
+                        self.land();
                         apm::MavResult::MAV_RESULT_ACCEPTED
                     }
                     MavCmd::MAV_CMD_NAV_RETURN_TO_LAUNCH => {
-                        self.mission_index = None;
-                        self.target = Some((self.home.0, self.home.1, 0.0));
+                        self.custom_mode = if self.ardupilot { COPTER_RTL } else { px4_mode(4, 5) };
+                        self.return_home();
                         apm::MavResult::MAV_RESULT_ACCEPTED
                     }
-                    MavCmd::MAV_CMD_MISSION_START if self.armed && !self.mission.is_empty() => {
-                        let first = usize::from(self.ardupilot);
-                        // Auto on ArduCopter, Mission on PX4.
-                        self.custom_mode = if self.ardupilot { 3 } else { (4 << 16) | (4 << 24) };
-                        self.speed = SPEED;
-                        self.enter(first);
+                    MavCmd::MAV_CMD_MISSION_START if self.armed && self.mission.len() > usize::from(self.ardupilot) => {
+                        self.start_mission();
                         out.push(self.text("Mission started"));
                         apm::MavResult::MAV_RESULT_ACCEPTED
                     }
@@ -612,115 +821,271 @@ impl Sim {
         out
     }
 
-    fn step(&mut self, dt: f64) -> Vec<MavMessage> {
-        let mut out = Vec::new();
-        let Some((lat, lon, alt)) = self.target else {
-            return out;
-        };
-        let dn = (lat - self.pos.0) * METERS_PER_DEG;
-        let de = (lon - self.pos.1) * METERS_PER_DEG * self.pos.0.to_radians().cos();
-        let dist = (dn * dn + de * de).sqrt();
-        if dist > 0.5 {
-            let step = (self.speed * self.speed_factor * dt).min(dist);
-            self.pos.0 += dn / dist * step / METERS_PER_DEG;
-            self.pos.1 += de / dist * step / (METERS_PER_DEG * self.pos.0.to_radians().cos());
-            self.heading = de.atan2(dn).to_degrees().rem_euclid(360.0) as f32;
+    /// Moves the vehicle by `dt` seconds: towards the target with limited acceleration, slower near it so that it
+    /// stops there. Drains the battery.
+    fn step(&mut self, dt: f64, now: Instant) -> Vec<MavMessage> {
+        if dt <= 0.0 {
+            return Vec::new();
         }
-        let dz = alt - self.alt;
-        self.alt += dz.signum() * (3.0 * dt as f32).min(dz.abs());
-        if dist <= 0.5 && dz.abs() < 0.2 {
-            match self.mission_index {
-                Some(i) if i + 1 < self.mission.len() => {
-                    let hold = self.mission[i].param1;
-                    if self.mission[i].command == MavCmd::MAV_CMD_NAV_WAYPOINT && hold > 0.0 {
-                        let until = *self
-                            .hold_until
-                            .get_or_insert(Instant::now() + Duration::from_secs_f32(hold));
-                        if Instant::now() < until {
-                            return out;
-                        }
-                    }
-                    self.enter(i + 1);
+        let mut out = self.battery(dt);
+        let l = self.limits();
+        let cos_lat = self.pos.0.to_radians().cos();
+        if !self.armed {
+            // Disarmed in the air: it falls.
+            self.target = None;
+            self.route.clear();
+            self.vel = (0.0, 0.0);
+            self.climb = if self.alt > 0.0 {
+                self.climb - (GRAVITY * dt) as f32
+            } else {
+                0.0
+            };
+            self.alt = (self.alt + self.climb * dt as f32).max(0.0);
+            self.tilt = (0.0, 0.0);
+            return out;
+        }
+        let (want, dz, dist) = match self.target {
+            Some((lat, lon, alt)) => {
+                let (dn, de) = (
+                    (lat - self.pos.0) * METERS_PER_DEG,
+                    (lon - self.pos.1) * METERS_PER_DEG * cos_lat,
+                );
+                let dist = dn.hypot(de);
+                let speed = self.speed.min((2.0 * l.accel * dist).sqrt());
+                let want = if dist > 0.01 {
+                    (de / dist * speed, dn / dist * speed)
+                } else {
+                    (0.0, 0.0)
+                };
+                (want, alt - self.alt, dist)
+            }
+            None => ((0.0, 0.0), 0.0, 0.0),
+        };
+        let old = self.vel;
+        let (ae, an) = (want.0 - old.0, want.1 - old.1);
+        let change = ae.hypot(an);
+        let limit = (l.accel * dt).min(change);
+        if change > 0.0 {
+            self.vel = (old.0 + ae / change * limit, old.1 + an / change * limit);
+        }
+        self.pos.0 += self.vel.1 * dt / METERS_PER_DEG;
+        self.pos.1 += self.vel.0 * dt / (METERS_PER_DEG * cos_lat);
+        let ground_speed = self.vel.0.hypot(self.vel.1);
+        if ground_speed > 1.0 {
+            self.heading = self.vel.0.atan2(self.vel.1).to_degrees().rem_euclid(360.0) as f32;
+        }
+        let rate = if dz > 0.0 {
+            l.up
+        } else if self.alt < 10.0 {
+            l.land
+        } else {
+            l.down
+        } as f32;
+        let dz_step = (rate * dt as f32).min(dz.abs());
+        self.alt += dz.signum() * dz_step;
+        self.climb = dz.signum() * dz_step / dt as f32;
+
+        // Tilt: the acceleration and the drag at speed (about 10° at 8 m/s), in the body axes, filtered.
+        let force = |i: usize| {
+            let (a, v) = if i == 0 {
+                ((self.vel.0 - old.0) / dt, self.vel.0)
+            } else {
+                ((self.vel.1 - old.1) / dt, self.vel.1)
+            };
+            a + 0.22 * v
+        };
+        let (fe, fn_) = (force(0), force(1));
+        let h = (self.heading as f64).to_radians();
+        let forward = fn_ * h.cos() + fe * h.sin();
+        let right = -fn_ * h.sin() + fe * h.cos();
+        let wanted = ((right / GRAVITY).atan() as f32, (-forward / GRAVITY).atan() as f32);
+        let k = (dt * 8.0).min(1.0) as f32;
+        let tilt = (
+            self.tilt.0 + (wanted.0 - self.tilt.0) * k,
+            self.tilt.1 + (wanted.1 - self.tilt.1) * k,
+        );
+        self.tilt_rate = ((tilt.0 - self.tilt.0) / dt as f32, (tilt.1 - self.tilt.1) / dt as f32);
+        self.tilt = tilt;
+
+        if self.target.is_none() || dist > 0.5 || dz.abs() >= 0.2 || ground_speed > 0.5 {
+            if self.target.is_none() && self.alt < 0.2 {
+                // Armed on the ground without a task: it disarms after a time.
+                let since = *self.idle_since.get_or_insert(now);
+                if now - since > DISARM_DELAY {
+                    self.armed = false;
+                    self.idle_since = None;
+                    out.push(self.text("Disarming motors"));
                 }
-                _ => {
-                    self.mission_index = None;
-                    self.target = None;
-                    if self.alt < 0.2 && self.armed {
-                        self.armed = false;
-                        out.push(self.text("Landed, disarmed"));
+            }
+            return out;
+        }
+        self.idle_since = None;
+        let finished = match self.mission_index {
+            Some(i) if i + 1 < self.mission.len() => {
+                let item = &self.mission[i];
+                let holds = matches!(
+                    item.command,
+                    MavCmd::MAV_CMD_NAV_WAYPOINT | MavCmd::MAV_CMD_NAV_LOITER_TIME
+                );
+                if holds && item.param1 > 0.0 {
+                    let until = *self
+                        .hold_until
+                        .get_or_insert(now + Duration::from_secs_f32(item.param1));
+                    if now < until {
+                        return out;
                     }
                 }
+                self.enter(i + 1);
+                false
+            }
+            Some(_) => {
+                self.mission_index = None;
+                true
+            }
+            None => match self.route.pop_front() {
+                Some(next) => {
+                    self.target = Some(next);
+                    false
+                }
+                None => true,
+            },
+        };
+        if finished {
+            self.target = None;
+            if !self.ardupilot && self.custom_mode == px4_mode(4, 2) {
+                self.custom_mode = px4_mode(4, 3); // after the takeoff, PX4 holds
+            }
+            if self.alt < 0.2 {
+                self.armed = false;
+                out.push(self.text("Landed, disarmed"));
             }
         }
         out
     }
 
-    fn telemetry(&self, t: f32) -> Vec<MavMessage> {
-        let mut out = self.telemetry_base(t);
-        if let Some(i) = self.mission_index {
-            out.push(MavMessage::MISSION_CURRENT(apm::MISSION_CURRENT_DATA {
-                seq: i as u16,
-                ..Default::default()
-            }));
+    /// The battery of the X500: 4S, the capacity of the parameters, 22 A in flight, 20 mΩ. Below the low voltage,
+    /// ArduCopter warns and returns (BATT_FS_LOW_ACT 2). Below the low level, PX4 warns.
+    fn battery(&mut self, dt: f64) -> Vec<MavMessage> {
+        self.current = match (self.armed, self.alt > 0.2) {
+            (false, _) => 0.4,
+            (true, false) => 3.0,
+            (true, true) => 22.0 + 0.3 * self.vel.0.hypot(self.vel.1),
+        };
+        self.used_mah += self.current * dt / 3.6;
+        if self.battery_low || !self.armed {
+            return Vec::new();
+        }
+        let low = if self.ardupilot {
+            self.voltage() < self.param("BATT_LOW_VOLT").unwrap_or(14.4)
+        } else {
+            self.remaining() < self.param("BAT_LOW_THR").unwrap_or(0.15) * 100.0
+        };
+        if !low {
+            return Vec::new();
+        }
+        self.battery_low = true;
+        let used = self.used_mah.min(self.capacity());
+        if !self.ardupilot {
+            return vec![self.warning("Low battery level! Return advised")];
+        }
+        let text = format!("Battery 1 is low {:.2}V used {used:.0} mAh", self.voltage());
+        let mut out = vec![self.warning(&text)];
+        if self.param("BATT_FS_LOW_ACT") == Some(2.0) && self.alt > 0.2 {
+            self.custom_mode = COPTER_RTL;
+            self.return_home();
+            out.push(self.warning("Battery failsafe: RTL"));
         }
         out
     }
 
-    fn telemetry_base(&self, t: f32) -> Vec<MavMessage> {
-        let (roll, pitch) = if self.target.is_some() {
-            (0.08 * (t * 0.7).sin(), -0.12)
+    fn capacity(&self) -> f64 {
+        self.param(if self.ardupilot {
+            "BATT_CAPACITY"
         } else {
-            (0.0, 0.0)
-        };
+            "BAT1_CAPACITY"
+        })
+        .filter(|c| *c > 0.0)
+        .unwrap_or(5000.0) as f64
+    }
+
+    /// Per cent of the capacity that is left.
+    fn remaining(&self) -> f32 {
+        (100.0 * (1.0 - self.used_mah / self.capacity())).clamp(0.0, 100.0) as f32
+    }
+
+    /// From 16.8 V full to 13.6 V empty, less the drop at the current.
+    fn voltage(&self) -> f32 {
+        (16.8 - 3.2 * (1.0 - self.remaining() as f64 / 100.0) - 0.02 * self.current) as f32
+    }
+
+    /// Position, attitude and speed, for 10 Hz.
+    fn fast_telemetry(&self, boot_ms: u32) -> Vec<MavMessage> {
+        let ground_speed = self.vel.0.hypot(self.vel.1) as f32;
+        let (roll, pitch) = self.tilt;
+        let yaw = self.heading.to_radians();
         vec![
             MavMessage::ATTITUDE(apm::ATTITUDE_DATA {
+                time_boot_ms: boot_ms,
                 roll,
                 pitch,
-                yaw: self.heading.to_radians(),
-                // The measured rate lags the target a little and overshoots it, as a real vehicle does.
-                rollspeed: 0.77 * ((t - 0.08) * 2.0).sin(),
-                pitchspeed: 0.4 * ((t - 0.1) * 1.3).sin(),
+                yaw,
+                rollspeed: self.tilt_rate.0,
+                pitchspeed: self.tilt_rate.1,
+                yawspeed: 0.0,
+            }),
+            MavMessage::ATTITUDE_TARGET(apm::ATTITUDE_TARGET_DATA {
+                time_boot_ms: boot_ms,
+                q: quaternion(roll, pitch, yaw),
+                body_roll_rate: self.tilt_rate.0,
+                body_pitch_rate: self.tilt_rate.1,
                 ..Default::default()
             }),
             MavMessage::GIMBAL_DEVICE_ATTITUDE_STATUS(apm::GIMBAL_DEVICE_ATTITUDE_STATUS_DATA {
-                q: {
-                    let (p, y) = (self.gimbal.0.to_radians() / 2.0, self.gimbal.1.to_radians() / 2.0);
-                    [
-                        p.cos() * y.cos(),
-                        -p.sin() * y.sin(),
-                        p.sin() * y.cos(),
-                        p.cos() * y.sin(),
-                    ]
-                },
-                ..Default::default()
-            }),
-            MavMessage::ATTITUDE_TARGET(apm::ATTITUDE_TARGET_DATA {
-                body_roll_rate: 0.7 * (t * 2.0).sin(),
-                body_pitch_rate: 0.35 * (t * 1.3).sin(),
+                time_boot_ms: boot_ms,
+                q: quaternion(0.0, self.gimbal.0.to_radians(), self.gimbal.1.to_radians()),
                 ..Default::default()
             }),
             MavMessage::GLOBAL_POSITION_INT(apm::GLOBAL_POSITION_INT_DATA {
+                time_boot_ms: boot_ms,
                 lat: (self.pos.0 * 1e7) as i32,
                 lon: (self.pos.1 * 1e7) as i32,
                 alt: ((self.home_amsl + self.alt) * 1000.0) as i32,
                 relative_alt: (self.alt * 1000.0) as i32,
+                vx: (self.vel.1 * 100.0) as i16,
+                vy: (self.vel.0 * 100.0) as i16,
+                vz: (-self.climb * 100.0) as i16,
                 hdg: (self.heading * 100.0) as u16,
-                ..Default::default()
             }),
             MavMessage::VFR_HUD(apm::VFR_HUD_DATA {
-                groundspeed: if self.target.is_some() {
-                    (self.speed * self.speed_factor) as f32
-                } else {
-                    0.0
-                },
-                ..Default::default()
+                airspeed: ground_speed,
+                groundspeed: ground_speed,
+                heading: self.heading as i16,
+                throttle: if self.alt > 0.2 { 38 } else { 0 },
+                alt: self.home_amsl + self.alt,
+                climb: self.climb,
             }),
+        ]
+    }
+
+    /// GPS, battery, RC, traffic and mission state, for 2 Hz.
+    fn slow_telemetry(&self, boot_ms: u32, t: f32, now: Instant) -> Vec<MavMessage> {
+        let (fix_type, h_acc, v_acc) = self.gps(now);
+        let mut out = vec![
             MavMessage::GPS_RAW_INT(apm::GPS_RAW_INT_DATA {
-                fix_type: apm::GpsFixType::GPS_FIX_TYPE_3D_FIX,
+                time_usec: boot_ms as u64 * 1000,
+                fix_type,
+                lat: (self.pos.0 * 1e7) as i32,
+                lon: (self.pos.1 * 1e7) as i32,
+                alt: ((self.home_amsl + self.alt) * 1000.0) as i32,
+                eph: if h_acc < 100 { 60 } else { 80 },
+                epv: 120,
+                vel: (self.vel.0.hypot(self.vel.1) * 100.0) as u16,
+                cog: (self.heading * 100.0) as u16,
                 satellites_visible: 14,
-                eph: 80,
-                h_acc: 900,
-                v_acc: 1400,
+                h_acc,
+                v_acc,
+                vel_acc: 150,
+                hdg_acc: 0,
                 ..Default::default()
             }),
             MavMessage::GPS_STATUS(apm::GPS_STATUS_DATA {
@@ -733,9 +1098,9 @@ impl Sim {
                 ..Default::default()
             }),
             MavMessage::SYS_STATUS(apm::SYS_STATUS_DATA {
-                voltage_battery: 16200,
-                current_battery: 1250,
-                battery_remaining: 76,
+                voltage_battery: (self.voltage() * 1000.0) as u16,
+                current_battery: (self.current * 100.0) as i16,
+                battery_remaining: self.remaining() as i8,
                 ..Default::default()
             }),
             adsb(self.home, self.home_amsl, 0xA1B2C3, "DLH4AB", t * 0.05, 600.0, 120.0),
@@ -749,6 +1114,7 @@ impl Sim {
                 900.0,
             ),
             MavMessage::RC_CHANNELS(apm::RC_CHANNELS_DATA {
+                time_boot_ms: boot_ms,
                 chan1_raw: (1500.0 + 400.0 * (t * 0.9).sin()) as u16,
                 chan2_raw: (1500.0 + 400.0 * (t * 0.6).cos()) as u16,
                 chan3_raw: (1100.0 + 300.0 * (t * 0.3).sin().abs()) as u16,
@@ -761,7 +1127,15 @@ impl Sim {
                 rssi: 200,
                 ..Default::default()
             }),
-        ]
+        ];
+        if let Some(i) = self.mission_index {
+            out.push(MavMessage::MISSION_CURRENT(apm::MISSION_CURRENT_DATA {
+                seq: i as u16,
+                total: self.mission.len() as u16,
+                ..Default::default()
+            }));
+        }
+        out
     }
 
     fn heartbeat(&self) -> MavMessage {
@@ -778,10 +1152,60 @@ impl Sim {
                 apm::MavAutopilot::MAV_AUTOPILOT_PX4
             },
             base_mode,
-            system_status: apm::MavState::MAV_STATE_ACTIVE,
+            system_status: if self.armed {
+                apm::MavState::MAV_STATE_ACTIVE
+            } else {
+                apm::MavState::MAV_STATE_STANDBY
+            },
             mavlink_version: 3,
         })
     }
+}
+
+const COPTER_AUTO: u32 = 3;
+const COPTER_GUIDED: u32 = 4;
+const COPTER_RTL: u32 = 6;
+const COPTER_LAND: u32 = 9;
+
+const fn px4_mode(main: u32, sub: u32) -> u32 {
+    (main << 16) | (sub << 24)
+}
+
+struct Limits {
+    speed: f64,
+    up: f64,
+    down: f64,
+    land: f64,
+    accel: f64,
+    rtl_alt: f64,
+    takeoff_alt: f64,
+}
+
+enum Action {
+    Return,
+    Land,
+    Mission,
+    Takeoff,
+    Hold,
+}
+
+fn status(severity: apm::MavSeverity, text: &str) -> MavMessage {
+    MavMessage::STATUSTEXT(apm::STATUSTEXT_DATA {
+        severity,
+        text: text.into(),
+        ..Default::default()
+    })
+}
+
+/// Roll, pitch and yaw (radians) as a quaternion w, x, y, z.
+fn quaternion(roll: f32, pitch: f32, yaw: f32) -> [f32; 4] {
+    let ((sr, cr), (sp, cp), (sy, cy)) = ((roll / 2.0).sin_cos(), (pitch / 2.0).sin_cos(), (yaw / 2.0).sin_cos());
+    [
+        cr * cp * cy + sr * sp * sy,
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+    ]
 }
 
 const LOG_SIZES: [u32; 3] = [40_000, 120_000, 9_000];
@@ -800,14 +1224,15 @@ fn adsb(home: (f64, f64), amsl: f32, icao: u32, callsign: &str, angle: f32, radi
     })
 }
 
-/// Runs one vehicle on its own connection until `stop` is set. It flies `speed_factor` of the commanded speed,
-/// as with a head wind. `view` gets a copy of the telemetry.
+/// Runs one vehicle on its own connection until `stop` is set. `params` overwrite the defaults of the frame. `view`
+/// gets a copy of the telemetry.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     address: &str,
     sysid: u32,
     ardupilot: bool,
     at: Placement,
-    speed_factor: f64,
+    params: &[(String, f32)],
     view: Option<std::net::SocketAddr>,
     stop: &AtomicBool,
 ) -> std::io::Result<()> {
@@ -821,21 +1246,23 @@ pub fn run(
         sequence: 0,
     };
     let mut sim = Sim::new(ardupilot, sysid);
-    sim.speed_factor = speed_factor;
+    for (name, value) in params {
+        sim.set_param(name, *value);
+    }
+    sim.speed = sim.limits().speed;
     sim.pos = (at.lat, at.lon);
     sim.home = sim.pos;
     sim.home_amsl = at.alt_amsl;
     sim.heading = at.heading_deg;
-    println!(
-        "simulating {} quad, system {sysid}, on {address}",
-        if ardupilot { "ArduPilot" } else { "PX4" }
-    );
 
     let start = Instant::now();
-    let mut last_hb = Instant::now() - Duration::from_secs(1);
-    let mut last_tick = Instant::now();
+    let mut last_tick = start;
     let mut greeted = false;
-    while !stop.load(Ordering::Relaxed) {
+    // Ticks of 50 ms: commands at 20 Hz, position and attitude at 10 Hz, the rest at 2 Hz and 1 Hz.
+    for tick in 0u64.. {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         // The window of OxideSim asks for the mission and home on its own link.
         for link in std::iter::once(&conn).chain(view.as_ref()) {
             while let Ok((_, msg)) = link.try_recv() {
@@ -849,14 +1276,20 @@ pub fn run(
                 }
             }
         }
-        let dt = last_tick.elapsed().as_secs_f64();
-        last_tick = Instant::now();
-        let mut out = sim.step(dt);
-        out.extend(sim.telemetry(start.elapsed().as_secs_f32()));
-        if last_hb.elapsed() >= Duration::from_secs(1) {
-            last_hb = Instant::now();
+        let now = Instant::now();
+        let mut out = sim.step((now - last_tick).as_secs_f64(), now);
+        last_tick = now;
+        let boot_ms = (now - start).as_millis() as u32;
+        let t = (now - start).as_secs_f32();
+        if tick.is_multiple_of(2) {
+            out.extend(sim.fast_telemetry(boot_ms));
+        }
+        if tick.is_multiple_of(10) {
+            out.extend(sim.slow_telemetry(boot_ms, t, now));
+        }
+        if tick.is_multiple_of(20) {
             out.push(sim.heartbeat());
-            if start.elapsed() > Duration::from_secs(2) && !greeted {
+            if t > 2.0 && !greeted {
                 greeted = true;
                 let firmware = if ardupilot { "ArduPilot" } else { "PX4" };
                 out.push(sim.text(&format!("System {sysid} ready ({firmware})")));
@@ -865,6 +1298,7 @@ pub fn run(
             out.push(MavMessage::HOME_POSITION(apm::HOME_POSITION_DATA {
                 latitude: (sim.home.0 * 1e7) as i32,
                 longitude: (sim.home.1 * 1e7) as i32,
+                altitude: (sim.home_amsl * 1000.0) as i32,
                 ..Default::default()
             }));
         }
@@ -875,22 +1309,9 @@ pub fn run(
             }
             header.sequence = header.sequence.wrapping_add(1);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(50).saturating_sub(now.elapsed()));
     }
     Ok(())
-}
-
-/// Prints a joined RTCM3 frame with its type and the result of its length check.
-fn rtcm_received(frame: &[u8]) {
-    if let [0xd3, a, b, t0, t1, ..] = frame {
-        let length_ok = frame.len() == 3 + ((((*a & 3) as usize) << 8) | *b as usize) + 3;
-        let kind = ((*t0 as u16) << 4) | (*t1 as u16 >> 4);
-        println!(
-            "RTCM {kind}: {} bytes, length {}",
-            frame.len(),
-            if length_ok { "ok" } else { "WRONG" }
-        );
-    }
 }
 
 fn mission_request(seq: u16, mission_type: apm::MavMissionType) -> MavMessage {
@@ -928,5 +1349,138 @@ mod tests {
             assert!(sim.params.iter().any(|p| p.0 == id && p.1 == 7.0));
             assert_eq!(sim.params.iter().any(|p| p.0 == "SYS_AUTOSTART"), !ardupilot);
         }
+    }
+
+    /// Steps `sim` for `seconds` at 20 Hz from `t`. Returns the time at the end and the highest altitude.
+    fn fly(sim: &mut Sim, t: &mut Instant, seconds: f64) -> f32 {
+        let mut top = sim.alt;
+        for _ in 0..(seconds * 20.0) as usize {
+            *t += Duration::from_millis(50);
+            sim.step(0.05, *t);
+            top = top.max(sim.alt);
+        }
+        top
+    }
+
+    fn command(sim: &mut Sim, command: MavCmd, p1: f32, p2: f32, p7: f32) -> apm::MavResult {
+        let c = apm::COMMAND_LONG_DATA {
+            command,
+            param1: p1,
+            param2: p2,
+            param7: p7,
+            ..Default::default()
+        };
+        let out = sim.handle(MavMessage::COMMAND_LONG(c));
+        out.iter()
+            .find_map(|m| match m {
+                MavMessage::COMMAND_ACK(a) => Some(a.result),
+                _ => None,
+            })
+            .unwrap_or(apm::MavResult::MAV_RESULT_DENIED)
+    }
+
+    #[test]
+    fn rtl_mode_climbs_returns_lands_and_disarms() {
+        let mut sim = Sim::new(true, 1);
+        let mut t = Instant::now();
+        assert_eq!(
+            command(&mut sim, MavCmd::MAV_CMD_NAV_TAKEOFF, 0.0, 0.0, 5.0),
+            apm::MavResult::MAV_RESULT_FAILED,
+            "not in Guided"
+        );
+        command(&mut sim, MavCmd::MAV_CMD_DO_SET_MODE, 1.0, COPTER_GUIDED as f32, 0.0);
+        command(&mut sim, MavCmd::MAV_CMD_COMPONENT_ARM_DISARM, 1.0, 0.0, 0.0);
+        command(&mut sim, MavCmd::MAV_CMD_NAV_TAKEOFF, 0.0, 0.0, 5.0);
+        fly(&mut sim, &mut t, 5.0);
+        assert!((sim.alt - 5.0).abs() < 0.2, "{}", sim.alt);
+        sim.target = Some((40.0 / METERS_PER_DEG, 0.0, 5.0));
+        fly(&mut sim, &mut t, 15.0);
+        assert!((sim.pos.0 * METERS_PER_DEG - 40.0).abs() < 0.5, "flew north");
+        assert!(sim.vel.0.hypot(sim.vel.1) < 0.5, "stopped at the target");
+        command(&mut sim, MavCmd::MAV_CMD_DO_SET_MODE, 1.0, COPTER_RTL as f32, 0.0);
+        let top = fly(&mut sim, &mut t, 60.0);
+        assert!(top > 14.8 && top < 15.3, "RTL_ALT 15 m: {top}");
+        assert!(
+            sim.pos.0.abs() * METERS_PER_DEG < 0.5 && sim.alt == 0.0,
+            "home, on the ground"
+        );
+        assert!(!sim.armed, "disarmed after the landing");
+        assert!(sim.used_mah > 0.0 && sim.remaining() < 100.0);
+    }
+
+    #[test]
+    fn mission_skips_do_items_and_auto_needs_a_mission() {
+        let mut sim = Sim::new(true, 1);
+        command(&mut sim, MavCmd::MAV_CMD_COMPONENT_ARM_DISARM, 1.0, 0.0, 0.0);
+        assert!(!sim.set_mode(COPTER_AUTO), "no mission");
+        let item = |command, z| apm::MISSION_ITEM_INT_DATA {
+            command,
+            z,
+            ..Default::default()
+        };
+        sim.mission = vec![
+            item(MavCmd::MAV_CMD_NAV_WAYPOINT, 0.0), // home
+            item(MavCmd::MAV_CMD_NAV_TAKEOFF, 10.0),
+            item(MavCmd::MAV_CMD_DO_SET_SERVO, 0.0),
+            item(MavCmd::MAV_CMD_DO_CHANGE_SPEED, 0.0),
+            item(MavCmd::MAV_CMD_NAV_WAYPOINT, 12.0),
+        ];
+        sim.mission[3].param2 = 3.0;
+        assert!(sim.set_mode(COPTER_AUTO));
+        assert_eq!(sim.mission_index, Some(1));
+        sim.enter(2);
+        assert_eq!(sim.mission_index, Some(4), "DO items take effect at once");
+        assert_eq!(sim.target.map(|t| t.2), Some(12.0));
+        assert_eq!(sim.speed, 3.0);
+    }
+
+    #[test]
+    fn corrections_give_rtk_and_stop_after_the_timeout() {
+        let mut sim = Sim::new(false, 1);
+        let now = Instant::now();
+        sim.rtcm_received(&[0xD3, 0, 2, 0x4C, 0xE0, 0, 0, 0]);
+        assert_eq!(sim.corrections, None, "bad checksum");
+        let mut frame = vec![0xD3, 0, 4, 0x4C, 0xE0, 0, 0];
+        let crc = ntrip::crc24q(&frame);
+        frame.extend(&crc.to_be_bytes()[1..]);
+        sim.rtcm_received(&frame);
+        assert!(sim.corrections.is_some());
+        sim.corrections = Some((now, now));
+        let fix = |sim: &Sim, after: u64| sim.gps(now + Duration::from_secs(after)).0;
+        assert_eq!(fix(&sim, 0), apm::GpsFixType::GPS_FIX_TYPE_DGPS);
+        sim.corrections = Some((now, now + Duration::from_secs(11)));
+        assert_eq!(fix(&sim, 11), apm::GpsFixType::GPS_FIX_TYPE_RTK_FIXED);
+        assert_eq!(fix(&sim, 17), apm::GpsFixType::GPS_FIX_TYPE_3D_FIX);
+    }
+
+    #[test]
+    fn params_from_files_change_the_flight_and_reads_by_name_answer() {
+        let mut sim = Sim::new(true, 1);
+        sim.set_param("WPNAV_SPEED", 1200.0);
+        sim.set_param("MY_NEW", 2.0);
+        assert_eq!(sim.limits().speed, 12.0);
+        let read = apm::PARAM_REQUEST_READ_DATA {
+            param_id: "MY_NEW".into(),
+            param_index: -1,
+            ..Default::default()
+        };
+        let out = sim.handle(MavMessage::PARAM_REQUEST_READ(read));
+        assert!(matches!(&out[..], [MavMessage::PARAM_VALUE(v)] if v.param_value == 2.0));
+        let log = apm::LOG_REQUEST_DATA_DATA {
+            id: 0,
+            ..Default::default()
+        };
+        assert!(
+            sim.handle(MavMessage::LOG_REQUEST_DATA(log)).is_empty(),
+            "log 0 does not exist"
+        );
+        let empty = apm::MISSION_COUNT_DATA {
+            count: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            &sim.handle(MavMessage::MISSION_COUNT(empty))[..],
+            [MavMessage::MISSION_ACK(_)]
+        ));
     }
 }

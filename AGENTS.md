@@ -32,7 +32,9 @@ copy of the scenario). Use `--headless` when no window is necessary. Do not use 
 - `src/main.rs`: the command line, the start of the vehicles, the stop on Ctrl+C.
 - `src/scenario.rs`: the TOML scenario and the start positions.
 - `src/ardupilot.rs`: the ArduCopter SITL processes and their work directories.
-- `src/lite.rs`: the Lite vehicle (a MAVLink protocol model without physics).
+- `src/lite.rs`: the Lite vehicle (a MAVLink protocol model with a simple point-mass flight).
+- `src/params.rs`: the parameter files (ArduPilot and QGroundControl formats).
+- `src/ntrip.rs`: the NTRIP caster and the RTCM 3 messages of the simulated base station.
 - `src/fleet.rs`: the running vehicles. `Fleet::sync` starts, stops and restarts them to agree with the scenario.
 - `src/telemetry.rs`: the MAVLink that the vehicles send to the window (position, attitude, mode, messages).
 - `src/view.rs`: the window (Bevy): the 3D scene, the camera, the editing with the mouse.

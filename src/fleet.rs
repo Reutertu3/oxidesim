@@ -2,15 +2,16 @@
 //! with the configuration that the scenario gives.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use crate::scenario::{Backend, Firmware, Placement, Scenario, Vehicle, World};
-use crate::{ardupilot, lite};
+use crate::ntrip::Caster;
+use crate::scenario::{Backend, Firmware, Ntrip, Placement, Scenario, Vehicle, World};
+use crate::{ardupilot, lite, params};
 
 pub enum Event {
     Info(String),
@@ -34,8 +35,14 @@ enum Process {
     Failed,
 }
 
+/// What the caster was started with: its settings, the base position and the address it listens on.
+#[derive(Clone, PartialEq)]
+struct CasterConfig(Ntrip, [f64; 3], IpAddr);
+
 pub struct Fleet {
     running: BTreeMap<u8, (Config, Process)>,
+    /// `None` in the second field: the caster did not start. It starts again when its configuration changes.
+    caster: Option<(CasterConfig, Option<Caster>)>,
     /// Gets a copy of the MAVLink of each vehicle.
     view: Option<SocketAddr>,
     pub arducopter: Option<PathBuf>,
@@ -45,6 +52,7 @@ impl Fleet {
     pub fn new(view: Option<SocketAddr>) -> Self {
         Self {
             running: BTreeMap::new(),
+            caster: None,
             view,
             arducopter: None,
         }
@@ -75,6 +83,7 @@ impl Fleet {
             })
             .unwrap_or_default();
         let mut events = Vec::new();
+        self.sync_caster(scenario, &mut events);
         let changed: Vec<u8> = self
             .running
             .iter()
@@ -94,9 +103,46 @@ impl Fleet {
         events
     }
 
-    /// Reports the vehicles that stopped by themselves.
+    fn sync_caster(&mut self, scenario: Option<&Scenario>, events: &mut Vec<Event>) {
+        let wanted = scenario.and_then(|s| {
+            let w = &s.world;
+            // A ground station on this computer: the caster is not open to the network.
+            let local = w
+                .gcs
+                .parse::<SocketAddr>()
+                .map_or(w.gcs.starts_with("localhost:"), |a| a.ip().is_loopback());
+            let bind = if local {
+                Ipv4Addr::LOCALHOST
+            } else {
+                Ipv4Addr::UNSPECIFIED
+            };
+            let base = [w.home[0], w.home[1], w.altitude as f64];
+            Some(CasterConfig(s.ntrip.clone()?, base, bind.into()))
+        });
+        if self.caster.as_ref().map(|(c, _)| c) == wanted.as_ref() {
+            return;
+        }
+        self.caster = wanted.map(|c| {
+            let caster = Caster::start(c.2, &c.0, c.1);
+            match &caster {
+                Ok(caster) => events.push(Event::Info(format!(
+                    "NTRIP caster on {}, mountpoint {}",
+                    caster.address, c.0.mountpoint
+                ))),
+                Err(e) => events.push(Event::Error(format!("NTRIP caster on port {}: {e}", c.0.port))),
+            }
+            (c, caster.ok())
+        });
+    }
+
+    /// Reports the vehicles that stopped by themselves, and the clients of the caster.
     pub fn poll(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
+        if let Some((_, Some(caster))) = &self.caster
+            && let Ok(clients) = caster.events.lock()
+        {
+            events.extend(clients.try_iter().map(Event::Info));
+        }
         for (id, (_, process)) in &mut self.running {
             let ended = match process {
                 Process::Sitl(child) => child.try_wait().ok().flatten().is_some(),
@@ -127,9 +173,16 @@ impl Fleet {
     fn start(&self, c: &Config, base: &Path, events: &mut Vec<Event>) -> Process {
         let id = c.vehicle.system_id;
         let gcs = &c.world.gcs;
+        let files: Vec<_> = c.vehicle.params.iter().map(|p| base.join(p)).collect();
+        let params = match params::load(&files) {
+            Ok(p) => p,
+            Err(e) => {
+                events.push(Event::Error(format!("System {id}: {e}")));
+                return Process::Failed;
+            }
+        };
         match (c.vehicle.backend, c.vehicle.firmware) {
             (Backend::Sitl, Firmware::Ardupilot) => {
-                let params: Vec<_> = c.vehicle.params.iter().map(|p| base.join(p)).collect();
                 let binary = ardupilot::binary(self.arducopter.as_deref());
                 let instance = id as usize - 1;
                 match ardupilot::spawn(instance, id, c.at, &c.world, &params, self.view, &binary) {
@@ -159,7 +212,7 @@ impl Fleet {
         let stop = Arc::new(AtomicBool::new(false));
         let (address, flag, view, at) = (format!("udpout:{gcs}"), stop.clone(), self.view, c.at);
         let ardupilot = c.vehicle.firmware == Firmware::Ardupilot;
-        let thread = std::thread::spawn(move || lite::run(&address, id as u32, ardupilot, at, 1.0, view, &flag));
+        let thread = std::thread::spawn(move || lite::run(&address, id as u32, ardupilot, at, &params, view, &flag));
         Process::Lite(stop, thread)
     }
 

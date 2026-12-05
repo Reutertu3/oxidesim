@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icon.png" alt="OxideSim logo" width="128"></p>
+
 # OxideSim
 
 OxideSim simulates vehicles for [OxideGroundControl](https://github.com/Reutertu3/oxidegroundcontrol) and other
@@ -5,8 +7,10 @@ MAVLink ground stations. A scenario file sets where the vehicles start and what 
 
 - **sitl**: the real flight firmware in software-in-the-loop mode. At this time, ArduCopter with the SITL
   multicopter physics and a Holybro X500 frame model.
-- **lite**: a protocol-level vehicle without a flight model. It answers parameters, missions, commands and
-  calibrations, and it flies straight lines. It starts at once and needs no firmware.
+- **lite**: a protocol-level vehicle without the firmware. It answers parameters, missions, commands and
+  calibrations. It flies with limited acceleration at the speeds of its parameters, its modes do what the firmware
+  does (for example RTL climbs to `RTL_ALT`, flies home and lands), its battery drains, and with RTCM corrections its
+  GPS goes to RTK float and RTK fixed. It starts at once.
 
 ## Use
 
@@ -44,6 +48,7 @@ With `--headless`, OxideSim opens no window and starts the vehicles at once. Pus
 | Drag with the right button | Turn the view |
 | Mouse wheel | Zoom |
 | F, T, Home | Focus on the selected vehicle, view from the top, reset the view |
+| Ctrl+O, Ctrl+S, Ctrl+Shift+S | Open, Save, Save as |
 | Delete, Escape | Remove the selected vehicle, clear the selection |
 
 The changes also apply in Run mode: OxideSim restarts a vehicle at its new start position or with its new
@@ -56,7 +61,8 @@ the binary in Settings.
 The vehicles send a copy of their MAVLink to the window: SITL vehicles on `serial1`, Lite vehicles on a second
 UDP output. The ground station continues to receive the vehicles as usual.
 
-When the scenario has unsaved changes, OxideSim asks before the window closes.
+When the scenario has unsaved changes, OxideSim asks before the window closes and before Open. The window title
+shows the file name, with ● for unsaved changes.
 
 ## Map
 
@@ -65,6 +71,45 @@ tiles at zoom 17 around home (approximately 2.5 km × 2.5 km) and keeps them in 
 uses the satellite tiles in the offline store of OxideGroundControl. The terms of use of the tile servers apply:
 [OpenStreetMap tile usage policy](https://operations.osmfoundation.org/policies/tiles/), [Esri terms of
 use](https://www.esri.com/en-us/legal/terms/full-master-agreement).
+
+## Parameters
+
+Two ways load parameter files. Both read the ArduPilot format (`NAME VALUE` or `NAME,VALUE`) and the
+QGroundControl export (`.params`). They ignore `SYSID_THISMAV` and `MAV_SYS_ID`: the system ID comes from the
+scenario.
+
+- **Parameter files** (inspector, also `params` in the scenario): OxideSim loads them at each start, after the
+  frame defaults. A change restarts the vehicle.
+- **Load into vehicle** (inspector, Run mode): OxideSim sends a file to the running vehicle (PARAM_SET) on the
+  link of the window. The scenario does not change. A parameter is loaded when the vehicle sends its value back.
+  OxideSim sends a parameter again after 1.5 s, three times at most, and then tells the parameters without an
+  answer. A parameter that needs a reboot (for example `FRAME_CLASS`) has its effect only after the next start: put
+  it into the parameter files.
+
+## RTK and NTRIP
+
+Inspector without a selected vehicle, **NTRIP caster**: in Run mode, OxideSim is an NTRIP caster (version 1 and
+2) with a simulated RTK base station at home. In the scenario:
+
+```toml
+[ntrip]
+port = 2101            # TCP port
+mountpoint = "OXIDESIM"
+```
+
+Connect the NTRIP client of the ground station to the address of OxideSim, port 2101, mountpoint `OXIDESIM`, with
+any user name and password. The ground station sends the corrections to the vehicles (GPS_RTCM_DATA). When the
+ground station is on this computer (`gcs` is a loopback address), the caster accepts only local connections.
+Else it accepts connections from the network.
+
+Once per second, the caster sends RTCM 3.3: 1005 (base position, every 10 s), MSM4 of GPS, GLONASS, Galileo and
+BeiDou (1074, 1084, 1094, 1124) and 1230 (every 10 s). The observations come from a simple sky model: a real GNSS
+receiver cannot calculate a position from them. The height of the base is the ground altitude of the scenario,
+without the geoid separation.
+
+- **Lite vehicles**: with valid frames (CRC-24Q), the GPS goes to DGPS, after 2 s to RTK float and after 10 s to
+  RTK fixed (14 mm). 5 s without corrections: 3D fix again.
+- **SITL vehicles**: ArduPilot SITL does not use RTCM. Its simulated GPS stays at a 3D fix.
 
 ## Missions and home
 
